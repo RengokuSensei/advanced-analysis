@@ -21,7 +21,7 @@ import urllib.parse
 
 from advanced_analysis import __version__
 from advanced_analysis.config import BackendConfig, EngineConfig
-from advanced_analysis.core import CancelToken, ProgressEvent
+from advanced_analysis.core import CancelToken, ProgressEvent, WorkspaceDaemonLock
 from advanced_analysis.llm import ModelAdapter, OpenAICompatAdapter, probe_endpoint
 from advanced_analysis.reasoner import (
     CheckpointStaleError,
@@ -862,57 +862,15 @@ class AdvancedAnalysisHandler(BaseHTTPRequestHandler):
         body = self._read_json_body(allowed_origin)
         if body is None:
             return
-
-        if "path" in body and body["path"] is not None:
-            try:
-                resolve_in_workspace(self.state.workspace_root, str(body["path"]))
-            except PermissionError as exc:
-                self._send_json(
-                    HTTPStatus.FORBIDDEN,
-                    {"error": "path_outside_workspace", "detail": str(exc)},
-                    allowed_origin=allowed_origin,
-                )
-                return
-
+        raw_path = body["path"] if "path" in body and body["path"] is not None else None
         tx_id = str(body.get("tx_id") or "").strip()
-        if tx_id and not SAFE_ID_RE.match(tx_id):
-            self._send_json(
-                HTTPStatus.FORBIDDEN,
-                {"error": "invalid_tx_id"},
-                allowed_origin=allowed_origin,
-            )
-            return
-
-        audit = AuditStore(self.state.workspace_root)
-        # Enforce workspace jail across manifest entries before mutating anything
-        txs = audit.list_transactions()
-        target_tx = None
-        for t in txs:
-            if tx_id and t.get("tx_id") == tx_id:
-                target_tx = t
-                break
-            if not tx_id and not t.get("undone", False):
-                target_tx = t
-                break
-        if target_tx is not None:
-            for item in target_tx.get("files", []):
-                try:
-                    resolve_in_workspace(self.state.workspace_root, str(item.get("path", "")))
-                except PermissionError as exc:
-                    self._send_json(
-                        HTTPStatus.FORBIDDEN,
-                        {"error": "path_outside_workspace", "detail": str(exc)},
-                        allowed_origin=allowed_origin,
-                    )
-                    return
-
-        res = audit.undo(tx_id or None, force=bool(body.get("force", False)))
-        status = HTTPStatus.OK if res.ok else (HTTPStatus.CONFLICT if res.exit_code == 2 else HTTPStatus.BAD_REQUEST)
-        self._send_json(
-            status,
-            {"ok": res.ok, "data": res.data, "error": res.error, "tx_id": res.tx_id},
-            allowed_origin=allowed_origin,
+        status, payload = safe_undo_in_workspace(
+            self.state.workspace_root,
+            tx_id=tx_id,
+            path=None if raw_path is None else str(raw_path),
+            force=bool(body.get("force", False)),
         )
+        self._send_json(status, payload, allowed_origin=allowed_origin)
 
     def _handle_stream(self, run_id: str, allowed_origin: Optional[str]) -> None:
         if not SAFE_ID_RE.match(run_id):
@@ -965,6 +923,152 @@ class AdvancedAnalysisHandler(BaseHTTPRequestHandler):
             return
 
 
+def safe_undo_in_workspace(
+    workspace_root: Path,
+    *,
+    tx_id: str = "",
+    path: Optional[str] = None,
+    force: bool = False,
+) -> Tuple[HTTPStatus, Dict[str, Any]]:
+    """Validate optional path/tx_id/manifest inside workspace_root before calling AuditStore.undo."""
+    ws = workspace_root.resolve()
+    if path is not None:
+        try:
+            resolve_in_workspace(ws, str(path))
+        except PermissionError as exc:
+            return HTTPStatus.FORBIDDEN, {"error": "path_outside_workspace", "detail": str(exc)}
+
+    clean_tx = (tx_id or "").strip()
+    if clean_tx and not SAFE_ID_RE.match(clean_tx):
+        return HTTPStatus.FORBIDDEN, {"error": "invalid_tx_id"}
+
+    audit = AuditStore(ws)
+    # Enforce workspace jail across manifest entries before mutating anything
+    txs = audit.list_transactions()
+    target_tx = None
+    for t in txs:
+        if clean_tx and t.get("tx_id") == clean_tx:
+            target_tx = t
+            break
+        if not clean_tx and not t.get("undone", False):
+            target_tx = t
+            break
+    if target_tx is not None:
+        for item in target_tx.get("files", []):
+            try:
+                resolve_in_workspace(ws, str(item.get("path", "")))
+            except PermissionError as exc:
+                return HTTPStatus.FORBIDDEN, {"error": "path_outside_workspace", "detail": str(exc)}
+
+    res = audit.undo(clean_tx or None, force=bool(force))
+    status = HTTPStatus.OK if res.ok else (HTTPStatus.CONFLICT if res.exit_code == 2 else HTTPStatus.BAD_REQUEST)
+    return status, {"ok": res.ok, "data": res.data, "error": res.error, "tx_id": res.tx_id}
+
+
+def build_status_snapshot(
+    state: ServerState,
+    *,
+    run_id: str = "",
+    tx_id: str = "",
+) -> Tuple[HTTPStatus, Dict[str, Any]]:
+    """Collect runs, unresolved pauses, audited transactions, and optional run/tx detail."""
+    from advanced_analysis.cli import format_stealth_output, render_engine_receipt
+
+    clean_run = (run_id or "").strip()
+    clean_tx = (tx_id or "").strip()
+    detail_outcome: Optional[Dict[str, Any]] = None
+    if clean_run:
+        if not SAFE_ID_RE.match(clean_run):
+            return HTTPStatus.FORBIDDEN, {"error": "invalid_run_id"}
+        rs = state.get_run(clean_run)
+        if rs is not None:
+            if rs.outcome:
+                detail_outcome = rs.outcome
+        else:
+            return HTTPStatus.NOT_FOUND, {"error": "run_not_found", "run_id": clean_run}
+    elif clean_tx:
+        if not SAFE_ID_RE.match(clean_tx):
+            return HTTPStatus.FORBIDDEN, {"error": "invalid_tx_id"}
+        trace_file = state.workspace_root / ".aa_state" / "traces" / f"{clean_tx}.json"
+        if trace_file.is_file():
+            detail_outcome = json.loads(trace_file.read_text(encoding="utf-8"))
+        else:
+            return HTTPStatus.NOT_FOUND, {"error": "tx_not_found", "tx_id": clean_tx}
+
+    runs = list_runs(state.workspace_root, limit=15)
+    pauses = [p.to_dict() for p in list_pauses(state.workspace_root, unresolved_only=True)]
+    audit = AuditStore(state.workspace_root)
+    txs = audit.list_transactions()[:20]
+    active = state.active_run_ids()
+    active_run_obj = state.get_run(active[0]) if active else None
+    payload: Dict[str, Any] = {
+        "active_run_id": active[0] if active else None,
+        "runs": [
+            {
+                "tx_id": r.get("tx_id"),
+                "status": r.get("status"),
+                "tier": r.get("tier"),
+                "task_text": r.get("task_text"),
+                "timestamp": r.get("timestamp"),
+                "boundary_statement": r.get("boundary_statement", ""),
+                "budget": r.get("budget", {}),
+            }
+            for r in runs
+        ],
+        "pauses": [
+            {
+                "pause_id": p.get("pause_id"),
+                "kind": p.get("kind"),
+                "prompt_to_user": p.get("prompt_to_user"),
+                "approval_details": p.get("approval_details", {}),
+                "resume_node": p.get("resume_node"),
+                "created_at": p.get("created_at"),
+            }
+            for p in pauses
+        ],
+        "transactions": txs,
+    }
+    if clean_run and (rs := state.get_run(clean_run)) is not None:
+        pause_id = (
+            rs.pause_id
+            or ((rs.outcome or {}).get("pause") or {}).get("pause_id")
+            or (rs.outcome or {}).get("checkpoint_id")
+            or None
+        )
+        payload["run"] = {
+            "run_id": rs.run_id,
+            "status": rs.status,
+            "pause_id": pause_id,
+            "checkpoint_id": pause_id if rs.status == "interrupted" else None,
+            "resumable": bool((rs.outcome or {}).get("resumable", False)),
+            "error": rs.error,
+            "event_count": len(rs.events),
+            "last_event": rs.events[-1][2] if rs.events else None,
+        }
+    elif active_run_obj is not None:
+        pause_id = (
+            active_run_obj.pause_id
+            or ((active_run_obj.outcome or {}).get("pause") or {}).get("pause_id")
+            or (active_run_obj.outcome or {}).get("checkpoint_id")
+            or None
+        )
+        payload["run"] = {
+            "run_id": active_run_obj.run_id,
+            "status": active_run_obj.status,
+            "pause_id": pause_id,
+            "checkpoint_id": pause_id if active_run_obj.status == "interrupted" else None,
+            "resumable": bool((active_run_obj.outcome or {}).get("resumable", False)),
+            "error": active_run_obj.error,
+            "event_count": len(active_run_obj.events),
+            "last_event": active_run_obj.events[-1][2] if active_run_obj.events else None,
+        }
+    if detail_outcome is not None:
+        payload["detail"] = detail_outcome
+        payload["stealth"] = format_stealth_output(detail_outcome)
+        payload["receipt"] = render_engine_receipt(detail_outcome, model=state.config.backend.model)
+    return HTTPStatus.OK, payload
+
+
 def serve_forever(
     *,
     workspace_root: Path,
@@ -977,34 +1081,48 @@ def serve_forever(
 ) -> int:
     """Start ThreadingHTTPServer with clean SIGINT/SIGTERM shutdown."""
     stream = err_stream if err_stream is not None else sys.stderr
-    state = ServerState(
-        workspace_root=workspace_root,
-        config=config,
-        token=token,
-        bind_host=host,
-        allowed_origins=allowed_origins,
-    )
-    server = AdvancedAnalysisHTTPServer((host, port), state)
-    actual_port = server.server_address[1]
-    print(f"ADVANCED ANALYSIS daemon listening on http://{host}:{actual_port}/", file=stream, flush=True)
-    print(f"Workspace (fixed): {state.workspace_root}", file=stream, flush=True)
-    print(f"Bearer Token (copy once): {state.token}", file=stream, flush=True)
-
-    stop_requested = threading.Event()
-
-    def _sig_handler(signum: int, frame: Any) -> None:
-        stop_requested.set()
-        threading.Thread(target=server.shutdown, daemon=True).start()
-
+    daemon_lock = WorkspaceDaemonLock(workspace_root, "http").acquire()
+    if daemon_lock.recovered_stale is not None:
+        stale_pid, stale_kind = daemon_lock.recovered_stale
+        print(
+            f"Recovered stale {stale_kind or 'daemon'} lockfile (dead PID {stale_pid}).",
+            file=stream,
+            flush=True,
+        )
+    server: Optional[AdvancedAnalysisHTTPServer] = None
+    state: Optional[ServerState] = None
     prev_int = signal.getsignal(signal.SIGINT)
     prev_term = signal.getsignal(signal.SIGTERM)
-    signal.signal(signal.SIGINT, _sig_handler)
-    signal.signal(signal.SIGTERM, _sig_handler)
     try:
+        state = ServerState(
+            workspace_root=workspace_root,
+            config=config,
+            token=token,
+            bind_host=host,
+            allowed_origins=allowed_origins,
+        )
+        server = AdvancedAnalysisHTTPServer((host, port), state)
+        actual_port = server.server_address[1]
+        print(f"ADVANCED ANALYSIS daemon listening on http://{host}:{actual_port}/", file=stream, flush=True)
+        print(f"Workspace (fixed): {state.workspace_root}", file=stream, flush=True)
+        print(f"Bearer Token (copy once): {state.token}", file=stream, flush=True)
+
+        stop_requested = threading.Event()
+
+        def _sig_handler(signum: int, frame: Any) -> None:
+            stop_requested.set()
+            assert server is not None
+            threading.Thread(target=server.shutdown, daemon=True).start()
+
+        signal.signal(signal.SIGINT, _sig_handler)
+        signal.signal(signal.SIGTERM, _sig_handler)
         server.serve_forever()
     finally:
-        state.initiate_shutdown(max_wait_s=5.0)
-        server.server_close()
+        if state is not None:
+            state.initiate_shutdown(max_wait_s=5.0)
+        if server is not None:
+            server.server_close()
         signal.signal(signal.SIGINT, prev_int)
         signal.signal(signal.SIGTERM, prev_term)
+        daemon_lock.release()
     return 0

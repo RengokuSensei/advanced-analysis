@@ -16,6 +16,7 @@ from advanced_analysis.core.flow import (
     run_parallel_branches,
     set_active_cancel_token,
 )
+from advanced_analysis.core.lockfile import WorkspaceDaemonLock, WorkspaceLockError, is_pid_alive
 from advanced_analysis.core.messages import AgentParticipant, Msg, MsgHub, build_fresh_inspector_messages
 from advanced_analysis.core.node import InspectorNode, Node, ScopedCommit
 from advanced_analysis.core.store import REQUIRED_TRACE_KEYS, ContextView, SharedStore, hash_payload
@@ -49,9 +50,12 @@ __all__ = [
     "SharedStore",
     "StepTicker",
     "TerminationCondition",
+    "WorkspaceDaemonLock",
+    "WorkspaceLockError",
     "build_fresh_inspector_messages",
     "emit_progress_event",
     "hash_payload",
+    "is_pid_alive",
     "make_event",
     "run_parallel_branches",
 ]

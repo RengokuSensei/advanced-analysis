@@ -78,6 +78,39 @@ python3 -m advanced_analysis.cli serve --workspace . --host 127.0.0.1 --port 876
 
 Open `http://127.0.0.1:8765/` and paste the one-time Bearer token printed to `stderr` (or configured via `AA_API_TOKEN`).
 
+---
+
+## MCP Server Integration (`aa mcp`)
+
+Start a pure-stdlib stdio MCP (`JSON-RPC 2.0` NDJSON) server pinned to a fixed workspace directory:
+
+```bash
+python3 -m advanced_analysis.cli mcp --workspace /path/to/repo
+```
+
+Example MCP client configuration (Antigravity / Claude Code):
+
+```json
+{
+  "mcpServers": {
+    "advanced-analysis": {
+      "command": "python3",
+      "args": [
+        "-m",
+        "advanced_analysis.cli",
+        "mcp",
+        "--workspace",
+        "/path/to/your/repo"
+      ]
+    }
+  }
+}
+```
+
+* **Exposed tools:** `aa_run`, `aa_status`, `aa_resume`, `aa_diagnostics`, and `aa_undo`. `aa_run` and `aa_resume` start asynchronously and return `run_id`; poll `aa_status` or abort in-flight work via `notifications/cancelled` (producing a resumable checkpoint).
+* **Single-daemon lockfile:** `aa serve` and `aa mcp` acquire `<workspace>/.aa_state/.daemon_lock` (`<pid>:<kind>`). Stale locks from exited processes are recovered automatically; concurrent live daemons on the same workspace are rejected unless `AA_ALLOW_MULTI_DAEMON=1` is set.
+* **Out-of-band shell approval policy:** `aa_resume` refuses `shell_approval` pauses (even when `approve=true`) so an untrusted MCP caller can never self-approve arbitrary shell commands. Approve those manually in a local terminal (`aa resume <pause_id> --approve`) or via the `aa serve` Web UI.
+
 ### Security Perimeter
 
 * **Loopback-Locked by Default:** binds strictly to `127.0.0.1:8765` unless `--host` is explicitly overridden. Fixed `workspace_root` is bound at startup and rejected (`403`) if passed in any HTTP request body.

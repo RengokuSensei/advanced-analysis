@@ -12,7 +12,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from advanced_analysis import __version__
 from advanced_analysis.config import BACKEND_DEFAULT_URLS, EngineConfig, PlatformInfo
-from advanced_analysis.core import StepTicker
+from advanced_analysis.core import StepTicker, WorkspaceLockError
 from advanced_analysis.llm import ModelAdapter, OpenAICompatAdapter, probe_endpoint
 from advanced_analysis.reasoner import (
     CheckpointStaleError,
@@ -465,14 +465,30 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
     cfg = _cfg_from_args(args)
     ws = Path(args.workspace or args.root).resolve()
-    return serve_forever(
-        workspace_root=ws,
-        config=cfg,
-        host=args.host,
-        port=args.port,
-        token=args.token or None,
-        allowed_origins=list(args.allow_origin or ()),
-    )
+    try:
+        return serve_forever(
+            workspace_root=ws,
+            config=cfg,
+            host=args.host,
+            port=args.port,
+            token=args.token or None,
+            allowed_origins=list(args.allow_origin or ()),
+        )
+    except WorkspaceLockError as exc:
+        print(str(exc), file=sys.stderr)
+        return EXIT_ERROR
+
+
+def cmd_mcp(args: argparse.Namespace) -> int:
+    from advanced_analysis.mcp_server import serve_mcp_stdio
+
+    cfg = _cfg_from_args(args)
+    ws = Path(args.workspace or args.root).resolve()
+    try:
+        return serve_mcp_stdio(workspace_root=ws, config=cfg)
+    except WorkspaceLockError as exc:
+        print(str(exc), file=sys.stderr)
+        return EXIT_ERROR
 
 
 def _add_shared_run_flags(p: argparse.ArgumentParser) -> None:
@@ -547,6 +563,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument("--allow-origin", action="append", default=[], help="Extra allowed CORS Origin (e.g. GitHub Pages URL).")
     _add_shared_run_flags(p_srv)
     p_srv.set_defaults(func=cmd_serve)
+
+    p_mcp = sub.add_parser("mcp", help="Start pure-stdlib stdio MCP server for agent clients.")
+    p_mcp.add_argument("--workspace", default="", help="Fixed workspace root (defaults to --root/cwd).")
+    _add_shared_run_flags(p_mcp)
+    p_mcp.set_defaults(func=cmd_mcp)
 
     return parser
 
