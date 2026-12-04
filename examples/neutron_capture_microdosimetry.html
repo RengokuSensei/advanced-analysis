@@ -1,0 +1,738 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Neutron Capture Microdosimetry — Deterministic 1920x1080 Code Animation</title>
+<style>
+  :root {
+    --bg-deep: #060913;
+    --grid-cyan: rgba(56, 189, 248, 0.09);
+    --accent-amber: #f59e0b;
+    --accent-cyan: #38bdf8;
+    --accent-crimson: #f43f5e;
+    --accent-emerald: #10b981;
+    --text-main: #f8fafc;
+    --text-dim: #94a3b8;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: #02040a;
+    color: var(--text-main);
+    font-family: 'JetBrains Mono', 'Fira Code', 'SF Mono', Consolas, monospace;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    min-height: 100vh;
+    overflow: hidden;
+  }
+  #stage-wrapper {
+    position: relative;
+    width: min(96vw, calc(88vh * (16 / 9)));
+    aspect-ratio: 16 / 9;
+    box-shadow: 0 25px 70px rgba(0, 0, 0, 0.85), 0 0 0 1px rgba(56, 189, 248, 0.2);
+    border-radius: 8px;
+    overflow: hidden;
+    background: var(--bg-deep);
+  }
+  canvas {
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+  #controls {
+    margin-top: 12px;
+    width: min(96vw, calc(88vh * (16 / 9)));
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    background: rgba(15, 23, 42, 0.85);
+    border: 1px solid rgba(56, 189, 248, 0.2);
+    padding: 8px 16px;
+    border-radius: 6px;
+    font-size: 12px;
+  }
+  button {
+    background: #0f172a;
+    color: var(--accent-cyan);
+    border: 1px solid rgba(56, 189, 248, 0.4);
+    padding: 5px 12px;
+    border-radius: 4px;
+    font-family: inherit;
+    font-size: 12px;
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+  button:hover {
+    background: rgba(56, 189, 248, 0.15);
+    border-color: var(--accent-cyan);
+  }
+  input[type="range"] {
+    flex: 1;
+    accent-color: var(--accent-cyan);
+    cursor: pointer;
+  }
+  .telemetry-pill {
+    color: var(--text-dim);
+    white-space: nowrap;
+  }
+  .telemetry-pill span {
+    color: var(--text-main);
+    font-weight: 600;
+  }
+</style>
+</head>
+<body>
+
+<div id="stage-wrapper">
+  <canvas id="animCanvas" width="1920" height="1080"></canvas>
+</div>
+
+<div id="controls">
+  <button id="playBtn">PAUSE</button>
+  <button id="restartBtn">RESTART</button>
+  <input type="range" id="scrubber" min="0" max="720" value="0" step="1" />
+  <div class="telemetry-pill">FRAME: <span id="frameLabel">000 / 720</span></div>
+  <div class="telemetry-pill">TIME: <span id="timeLabel">0.00s / 12.00s</span></div>
+  <div class="telemetry-pill">PHASE: <span id="phaseLabel">I. FAST MODERATION</span></div>
+</div>
+
+<script>
+/**
+ * DETERMINISTIC PROCEDURAL ANIMATION ENGINE (1920x1080 @ 60FPS)
+ * Compiled via Domain-Reasoner Φ_code_anim:
+ * - g_deterministic_clock = 1 (Pure function renderFrame(frameIndex), zero Date.now() drift)
+ * - g_frustum_safe_bounds = 1 (Strict 1920x1080 non-overlapping HUD zones)
+ * - s_bezier_motion_continuity = 1 (C2 smoothstep & cubic-bezier easing throughout)
+ */
+
+const canvas = document.getElementById('animCanvas');
+const ctx = canvas.getContext('2d');
+const W = 1920;
+const H = 1080;
+const FPS = 60;
+const TOTAL_FRAMES = 720; // 12.0 seconds exact loop
+
+// Mathematical Easing Primitives (No robotic linear cuts)
+const clamp = (v, min = 0, max = 1) => Math.max(min, Math.min(max, v));
+const norm = (v, a, b) => clamp((v - a) / (b - a), 0, 1);
+const easeOutCubic = t => 1 - Math.pow(1 - clamp(t), 3);
+const easeInOutCubic = t => {
+  t = clamp(t);
+  return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+};
+const easeOutBack = t => {
+  t = clamp(t);
+  const c1 = 1.70158;
+  const c3 = c1 + 1;
+  return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2);
+};
+
+// Pre-computed deterministic scattering nodes for Phase I (0.0s - 4.0s)
+const scatterNodes = [
+  { x: 160,  y: 540, E: "2.00 MeV",   v: "19,500 km/s", label: "Incident Cosmic Fast Neutron" },
+  { x: 410,  y: 360, E: "740 keV",    v: "11,900 km/s", label: "1H(n,n')1H Elastic Recoil #1" },
+  { x: 660,  y: 680, E: "180 keV",    v: "5,870 km/s",  label: "1H(n,n')1H Elastic Recoil #4" },
+  { x: 890,  y: 410, E: "12.4 keV",   v: "1,540 km/s",  label: "Epithermal Slowing (#11)" },
+  { x: 1120, y: 580, E: "0.0253 eV",  v: "2.20 km/s",   label: "Thermal Equilibrium (~18 Collisions)" }
+];
+
+// Deterministic background water/tissue lattice
+const latticePoints = [];
+for (let gx = 120; gx < 1800; gx += 95) {
+  for (let gy = 180; gy < 920; gy += 95) {
+    const hash = Math.sin(gx * 12.9898 + gy * 78.233) * 43758.5453;
+    const ox = (hash - Math.floor(hash) - 0.5) * 35;
+    const oy = (Math.sin(hash) * 0.5) * 35;
+    latticePoints.push({ x: gx + ox, y: gy + oy, isN14: ((gx + gy) % 285 === 0) });
+  }
+}
+
+function drawBlueprintGrid(t) {
+  // Deep background gradient
+  const grad = ctx.createRadialGradient(W * 0.5, H * 0.5, 100, W * 0.5, H * 0.5, 1200);
+  grad.addColorStop(0, '#0b1329');
+  grad.addColorStop(1, '#040711');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, W, H);
+
+  // Subtle isometric-style engineering grid
+  ctx.strokeStyle = 'rgba(56, 189, 248, 0.06)';
+  ctx.lineWidth = 1;
+  const gridSize = 60;
+  ctx.beginPath();
+  for (let x = 0; x <= W; x += gridSize) {
+    ctx.moveTo(x, 0);
+    ctx.lineTo(x, H);
+  }
+  for (let y = 0; y <= H; y += gridSize) {
+    ctx.moveTo(0, y);
+    ctx.lineTo(W, y);
+  }
+  ctx.stroke();
+
+  // Title-safe framing border
+  ctx.strokeStyle = 'rgba(56, 189, 248, 0.22)';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(48, 42, W - 96, H - 84);
+}
+
+function drawTopHUD(t, frame) {
+  // Header bar inside safe bounds
+  ctx.fillStyle = 'rgba(9, 14, 28, 0.88)';
+  ctx.fillRect(48, 42, W - 96, 78);
+  ctx.strokeStyle = 'rgba(56, 189, 248, 0.25)';
+  ctx.beginPath();
+  ctx.moveTo(48, 120);
+  ctx.lineTo(W - 48, 120);
+  ctx.stroke();
+
+  // Left Title
+  ctx.fillStyle = '#38bdf8';
+  ctx.font = '700 22px "JetBrains Mono", monospace';
+  ctx.fillText('NEUTRON CAPTURE IN HUMAN TISSUE // ICRP-110 MICRODOSIMETRY ENGINE', 78, 82);
+
+  ctx.fillStyle = '#94a3b8';
+  ctx.font = '500 15px "JetBrains Mono", monospace';
+  ctx.fillText('DAILY SEA-LEVEL RATE: 2.05×10⁶ CAPTURES/DAY (23.7/SEC) | 70 KG PHANTOM', 78, 107);
+
+  // Right Stage Pills
+  const phases = [
+    { name: '1. FAST MODERATION (1H)', active: t < 4.0 },
+    { name: '2. 1/v THERMAL CAPTURE',  active: t >= 4.0 && t < 7.5 },
+    { name: '3. 14N(n,p) vs 1H(n,γ)',  active: t >= 7.5 }
+  ];
+  let px = 1150;
+  phases.forEach((p) => {
+    const w = 225;
+    ctx.fillStyle = p.active ? 'rgba(56, 189, 248, 0.18)' : 'rgba(15, 23, 42, 0.6)';
+    ctx.strokeStyle = p.active ? '#38bdf8' : 'rgba(148, 163, 184, 0.25)';
+    ctx.lineWidth = p.active ? 2 : 1;
+    ctx.beginPath();
+    ctx.roundRect(px, 60, w, 42, 6);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = p.active ? '#f8fafc' : '#64748b';
+    ctx.font = '600 14px "JetBrains Mono", monospace';
+    ctx.fillText(p.name, px + 16, 86);
+    px += w + 16;
+  });
+}
+
+function drawPhase1Moderation(t) {
+  const alpha = t < 3.6 ? 1 : 1 - norm(t, 3.6, 4.2);
+  if (alpha <= 0) return;
+  ctx.save();
+  ctx.globalAlpha = alpha;
+
+  // Draw background tissue hydrogen nuclei
+  latticePoints.forEach((pt) => {
+    ctx.fillStyle = pt.isN14 ? 'rgba(244, 63, 94, 0.18)' : 'rgba(56, 189, 248, 0.14)';
+    ctx.beginPath();
+    ctx.arc(pt.x, pt.y, pt.isN14 ? 7 : 4, 0, Math.PI * 2);
+    ctx.fill();
+  });
+
+  // Progress along the 4 scattering segments (0.0s -> 3.4s)
+  const segFloat = norm(t, 0.2, 3.2) * (scatterNodes.length - 1);
+  const activeSeg = Math.floor(segFloat);
+  const segFrac = easeInOutCubic(segFloat - activeSeg);
+
+  // Draw completed path segments
+  ctx.strokeStyle = 'rgba(245, 158, 11, 0.65)';
+  ctx.lineWidth = 4;
+  ctx.setLineDash([10, 6]);
+  ctx.beginPath();
+  for (let i = 0; i <= activeSeg && i < scatterNodes.length; i++) {
+    const n = scatterNodes[i];
+    if (i === 0) ctx.moveTo(n.x, n.y);
+    else ctx.lineTo(n.x, n.y);
+  }
+  // Current interpolating segment
+  let curX = scatterNodes[scatterNodes.length - 1].x;
+  let curY = scatterNodes[scatterNodes.length - 1].y;
+  if (activeSeg < scatterNodes.length - 1) {
+    const n0 = scatterNodes[activeSeg];
+    const n1 = scatterNodes[activeSeg + 1];
+    curX = n0.x + (n1.x - n0.x) * segFrac;
+    curY = n0.y + (n1.y - n0.y) * segFrac;
+    ctx.lineTo(curX, curY);
+  }
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // Draw Scattering Nodes & Recoil Proton Vectors
+  scatterNodes.forEach((node, idx) => {
+    const reached = segFloat >= idx;
+    const pulse = reached ? easeOutBack(clamp((segFloat - idx) * 2.5)) : 0.3;
+
+    // Recoil proton shoot-off on impact
+    if (reached && idx > 0 && idx < 4) {
+      const dt = clamp((segFloat - idx) * 1.4, 0, 1);
+      const rx = node.x + (idx % 2 === 1 ? 75 : 65) * easeOutCubic(dt);
+      const ry = node.y + (idx % 2 === 1 ? -95 : 95) * easeOutCubic(dt);
+      ctx.strokeStyle = `rgba(244, 63, 94, ${1 - dt * 0.5})`;
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(node.x, node.y);
+      ctx.lineTo(rx, ry);
+      ctx.stroke();
+
+      ctx.fillStyle = '#f43f5e';
+      ctx.beginPath();
+      ctx.arc(rx, ry, 7, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.font = '600 13px "JetBrains Mono", monospace';
+      ctx.fillText('p+ recoil', rx + 12, ry + 4);
+    }
+
+    // Hydrogen target nucleus
+    ctx.fillStyle = reached ? '#38bdf8' : '#334155';
+    ctx.beginPath();
+    ctx.arc(node.x, node.y, 12 * pulse + 4, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Node telemetry box (strictly offset to prevent line collision)
+    if (reached) {
+      const boxY = idx % 2 === 0 ? node.y + 28 : node.y - 88;
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.92)';
+      ctx.strokeStyle = idx === 4 ? '#10b981' : 'rgba(56, 189, 248, 0.45)';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.roundRect(node.x - 115, boxY, 245, 62, 6);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = idx === 4 ? '#10b981' : '#f59e0b';
+      ctx.font = '700 15px "JetBrains Mono", monospace';
+      ctx.fillText(`E_n = ${node.E} (${node.v})`, node.x - 103, boxY + 24);
+      ctx.fillStyle = '#cbd5e1';
+      ctx.font = '500 13px "JetBrains Mono", monospace';
+      ctx.fillText(node.label, node.x - 103, boxY + 46);
+    }
+  });
+
+  // Glowing Traveling Neutron Particle
+  const glow = ctx.createRadialGradient(curX, curY, 2, curX, curY, 34);
+  glow.addColorStop(0, '#ffffff');
+  glow.addColorStop(0.35, '#f59e0b');
+  glow.addColorStop(1, 'rgba(245, 158, 11, 0)');
+  ctx.fillStyle = glow;
+  ctx.beginPath();
+  ctx.arc(curX, curY, 34, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Bottom Equation Banner for Phase I
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.92)';
+  ctx.strokeStyle = 'rgba(245, 158, 11, 0.4)';
+  ctx.beginPath();
+  ctx.roundRect(430, 885, 1060, 110, 8);
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.fillStyle = '#f59e0b';
+  ctx.font = '700 20px "JetBrains Mono", monospace';
+  ctx.fillText('PHASE I: FAST ELASTIC MODERATION  [ 1H(n,n\')1H  —  NOT CAPTURE ]', 465, 922);
+  ctx.fillStyle = '#e2e8f0';
+  ctx.font = '500 16px "JetBrains Mono", monospace';
+  ctx.fillText('Lethargy gain ξ_H = 1.00  |  N_collisions = ln(2×10⁶ eV / 0.0253 eV) ≈ 18.2 bounces in H₂O', 465, 952);
+  ctx.fillStyle = '#94a3b8';
+  ctx.font = '500 14px "JetBrains Mono", monospace';
+  ctx.fillText('Fast recoil protons account for 0.165 μSv/day (~82% of daily neutron dose) before thermal capture occurs.', 465, 978);
+
+  ctx.restore();
+}
+
+function drawPhase2ThermalCapture(t) {
+  if (t < 3.7 || t > 7.9) return;
+  const enter = easeOutCubic(norm(t, 3.7, 4.3));
+  const exit = t > 7.3 ? 1 - easeInOutCubic(norm(t, 7.3, 7.9)) : 1;
+  ctx.save();
+  ctx.globalAlpha = enter * exit;
+
+  const cx = W * 0.5;
+  const cy = 490;
+
+  // 1/v Cross-Section Halo Rings
+  const ringPulse = (t - 4.0) * 1.5;
+  for (let r = 0; r < 3; r++) {
+    const rad = 110 + r * 65 + Math.sin(ringPulse + r) * 8;
+    ctx.strokeStyle = `rgba(56, 189, 248, ${0.28 - r * 0.07})`;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(cx, cy, rad, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  // Approach of thermalized neutron (4.0s -> 5.4s)
+  const capT = norm(t, 4.1, 5.4);
+  const nx = cx - 420 * (1 - easeInOutCubic(capT));
+  const ny = cy + Math.sin(capT * Math.PI * 3) * 35 * (1 - capT);
+
+  if (capT < 1) {
+    // Draw thermal neutron
+    const nGlow = ctx.createRadialGradient(nx, ny, 2, nx, ny, 28);
+    nGlow.addColorStop(0, '#ffffff');
+    nGlow.addColorStop(0.4, '#10b981');
+    nGlow.addColorStop(1, 'rgba(16, 185, 129, 0)');
+    ctx.fillStyle = nGlow;
+    ctx.beginPath();
+    ctx.arc(nx, ny, 28, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#10b981';
+    ctx.font = '700 16px "JetBrains Mono", monospace';
+    ctx.fillText('Thermal n⁰ (0.0253 eV | v = 2,200 m/s)', nx - 165, ny - 34);
+  }
+
+  // Excited compound nucleus flash at t = 5.4s
+  const flash = t >= 5.4 ? Math.exp(-(t - 5.4) * 3.5) : 0;
+  if (flash > 0.01) {
+    const fGrad = ctx.createRadialGradient(cx, cy, 10, cx, cy, 320);
+    fGrad.addColorStop(0, `rgba(255, 255, 255, ${flash})`);
+    fGrad.addColorStop(0.4, `rgba(56, 189, 248, ${flash * 0.7})`);
+    fGrad.addColorStop(1, 'rgba(56, 189, 248, 0)');
+    ctx.fillStyle = fGrad;
+    ctx.beginPath();
+    ctx.arc(cx, cy, 320, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Target Nucleus Cluster (Nucleons)
+  const numNucleons = 14;
+  for (let i = 0; i < numNucleons; i++) {
+    const ang = (i / numNucleons) * Math.PI * 2 + t * 0.8;
+    const dist = (i % 2 === 0 ? 18 : 34) + (t >= 5.4 ? Math.sin(t * 25 + i) * 4 : 0);
+    const px = cx + Math.cos(ang) * dist;
+    const py = cy + Math.sin(ang) * dist;
+    ctx.fillStyle = i % 2 === 0 ? '#f43f5e' : '#38bdf8';
+    ctx.beginPath();
+    ctx.arc(px, py, 14, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,255,0.35)';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+  }
+
+  // Split Macroscopic Cross-Section Comparison Cards
+  const cardAlpha = easeOutCubic(norm(t, 5.2, 5.9));
+  ctx.globalAlpha *= cardAlpha;
+
+  // Left Card: Hydrogen-1 Capture Share
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.94)';
+  ctx.strokeStyle = '#38bdf8';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.roundRect(120, 340, 540, 270, 8);
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.fillStyle = '#38bdf8';
+  ctx.font = '700 22px "JetBrains Mono", monospace';
+  ctx.fillText('CHANNEL A: 1H(n,γ)2H [89.26%]', 150, 385);
+  ctx.fillStyle = '#e2e8f0';
+  ctx.font = '500 16px "JetBrains Mono", monospace';
+  ctx.fillText('• σ_th = 0.3326 barns | N_H = 4.18×10²⁷ atoms', 150, 425);
+  ctx.fillText('• Macroscopic Σ_H = 0.01986 cm⁻¹', 150, 458);
+  ctx.fillText('• Daily Rate: ~1,830,000 captures/day', 150, 491);
+  ctx.fillStyle = '#94a3b8';
+  ctx.fillText('• Emits 2.223 MeV gamma (MFP = 22.7 cm)', 150, 524);
+  ctx.fillStyle = '#10b981';
+  ctx.fillText('→ 68% OF GAMMAS ESCAPE THE BODY UNABSORBED', 150, 565);
+
+  // Right Card: Nitrogen-14 Capture Share
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.94)';
+  ctx.strokeStyle = '#f43f5e';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.roundRect(1260, 340, 540, 270, 8);
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.fillStyle = '#f43f5e';
+  ctx.font = '700 22px "JetBrains Mono", monospace';
+  ctx.fillText('CHANNEL B: 14N(n,p)14C [10.61%]', 1290, 385);
+  ctx.fillStyle = '#e2e8f0';
+  ctx.font = '500 16px "JetBrains Mono", monospace';
+  ctx.fillText('• σ_th = 1.830 barns  | N_N = 9.03×10²⁵ atoms', 1290, 425);
+  ctx.fillText('• Macroscopic Σ_N = 0.00236 cm⁻¹', 1290, 458);
+  ctx.fillText('• Daily Rate: ~217,500 captures/day', 1290, 491);
+  ctx.fillStyle = '#94a3b8';
+  ctx.fillText('• 583.5 keV p⁺ + 42.4 keV 14C⁶⁺ recoil ion', 1290, 524);
+  ctx.fillStyle = '#f59e0b';
+  ctx.fillText('→ 100% DEPOSITED INSIDE 10.2 μm (1 CELL!)', 1290, 565);
+
+  // Bottom Formula Bar
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.92)';
+  ctx.strokeStyle = 'rgba(56, 189, 248, 0.4)';
+  ctx.beginPath();
+  ctx.roundRect(380, 885, 1160, 110, 8);
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.fillStyle = '#38bdf8';
+  ctx.font = '700 20px "JetBrains Mono", monospace';
+  ctx.fillText('PHASE II: 1/v THERMAL ABSORPTION LAW  [ σ(v) ∝ 1/v  |  τ_th ≈ 202 μs  |  L_diff ≈ 2.74 cm ]', 415, 924);
+  ctx.fillStyle = '#e2e8f0';
+  ctx.font = '500 16px "JetBrains Mono", monospace';
+  ctx.fillText('38% of incident cosmic neutrons are captured in tissue; 62% leak out as body-moderated albedo neutrons.', 415, 960);
+
+  ctx.restore();
+}
+
+function drawPhase3Microdosimetry(t) {
+  if (t < 7.4) return;
+  const enter = easeOutCubic(norm(t, 7.4, 8.0));
+  ctx.save();
+  ctx.globalAlpha = enter;
+
+  // Split Screen Divider
+  ctx.strokeStyle = 'rgba(56, 189, 248, 0.35)';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(W * 0.5, 135);
+  ctx.lineTo(W * 0.5, 865);
+  ctx.stroke();
+
+  const simT = norm(t, 7.8, 11.2);
+
+  // =========================================================================
+  // LEFT PANEL: 1H(n,γ)2H — 2.223 MeV Gamma Escape vs Sparse Low-LET Track
+  // =========================================================================
+  const lx = 480;
+  const ly = 500;
+
+  ctx.fillStyle = '#38bdf8';
+  ctx.font = '700 23px "JetBrains Mono", monospace';
+  ctx.fillText('1H(n,γ)2H : LONG-RANGE LOW-LET PHOTON BATH', 110, 180);
+  ctx.fillStyle = '#94a3b8';
+  ctx.font = '500 15px "JetBrains Mono", monospace';
+  ctx.fillText('Photon Energy: 2.223 MeV | Tissue Mean Free Path (1/μ): 22.7 cm | LET: 0.22 keV/μm', 110, 210);
+
+  // Torso Cross-Section Boundary (Scale: 20 cm radius)
+  ctx.strokeStyle = 'rgba(56, 189, 248, 0.45)';
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.55)';
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.ellipse(lx, ly, 260, 195, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.fillStyle = '#64748b';
+  ctx.font = '600 14px "JetBrains Mono", monospace';
+  ctx.fillText('TORSO BOUNDARY (~30 cm chord | φ_escape ≈ 68%)', lx - 195, ly + 225);
+
+  // 2.223 MeV Gamma Wave escaping the torso boundary
+  const gDist = easeOutCubic(simT) * 380;
+  const gx = lx + Math.cos(-0.45) * gDist;
+  const gy = ly + Math.sin(-0.45) * gDist;
+
+  ctx.strokeStyle = '#38bdf8';
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  const steps = 60;
+  for (let s = 0; s <= steps; s++) {
+    const u = s / steps;
+    const d = u * gDist;
+    const wx = lx + Math.cos(-0.45) * d - Math.sin(-0.45) * Math.sin(u * 35 - t * 18) * 10;
+    const wy = ly + Math.sin(-0.45) * d + Math.cos(-0.45) * Math.sin(u * 35 - t * 18) * 10;
+    if (s === 0) ctx.moveTo(wx, wy);
+    else ctx.lineTo(wx, wy);
+  }
+  ctx.stroke();
+
+  ctx.fillStyle = '#38bdf8';
+  ctx.font = '700 15px "JetBrains Mono", monospace';
+  ctx.fillText('γ (2.223 MeV) → ESCAPES BODY', gx - 70, gy - 20);
+
+  // Deuterium nucleus stays behind
+  ctx.fillStyle = '#10b981';
+  ctx.beginPath();
+  ctx.arc(lx, ly, 12, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.font = '600 14px "JetBrains Mono", monospace';
+  ctx.fillText('Stable 2H (Deuterium, 1.33 keV)', lx - 115, ly + 32);
+
+  // =========================================================================
+  // RIGHT PANEL: 14N(n,p)14C — 10.2 μm Cell Nucleus High-LET Proton Dagger
+  // =========================================================================
+  const rx = 1440;
+  const ry = 500;
+
+  ctx.fillStyle = '#f43f5e';
+  ctx.font = '700 23px "JetBrains Mono", monospace';
+  ctx.fillText('14N(n,p)14C : SINGLE-CELL HIGH-LET BRAGG TRACK', 1020, 180);
+  ctx.fillStyle = '#94a3b8';
+  ctx.font = '500 15px "JetBrains Mono", monospace';
+  ctx.fillText('Proton: 583.5 keV (Range: 10.2 μm) + 14C Recoil: 42.4 keV | LET: 45–65 keV/μm', 1020, 210);
+
+  // Cell Nucleus Boundary (Diameter = 10.2 μm exact scale match!)
+  ctx.strokeStyle = 'rgba(244, 63, 94, 0.55)';
+  ctx.fillStyle = 'rgba(30, 12, 28, 0.55)';
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.arc(rx, ry, 200, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.fillStyle = '#fda4af';
+  ctx.font = '600 14px "JetBrains Mono", monospace';
+  ctx.fillText('SINGLE CELL NUCLEUS (Diameter ≈ 10.2 μm | φ_absorbed = 100%)', rx - 245, ry + 230);
+
+  // Draw Chromatin DNA Double Helix running through the cell nucleus
+  const breakActive = simT > 0.32;
+  for (let strand = 0; strand < 2; strand++) {
+    ctx.strokeStyle = strand === 0 ? 'rgba(56, 189, 248, 0.75)' : 'rgba(168, 85, 247, 0.75)';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    for (let dy = -165; dy <= 165; dy += 6) {
+      // Shatter displacement near y = 0 when proton strikes (Complex DSB)
+      const inBreakZone = breakActive && Math.abs(dy) < 28;
+      if (inBreakZone) continue;
+      const wave = Math.sin(dy * 0.065 + strand * Math.PI) * 26;
+      const hx = rx + 25 + wave;
+      const hy = ry + dy;
+      if (dy === -165 || (breakActive && dy === 30)) ctx.moveTo(hx, hy);
+      else ctx.lineTo(hx, hy);
+    }
+    ctx.stroke();
+  }
+
+  // Dense 583.5 keV Proton Bragg Track across the 10.2 μm nucleus
+  const pLen = easeOutCubic(simT) * 250;
+  const startX = rx - 115;
+  const startY = ry + 45;
+  const endX = startX + pLen * 0.92;
+  const endY = startY - pLen * 0.38;
+
+  // Ionization spur cloud (~18,000 ion pairs along 10.2 μm)
+  const numSpurs = Math.floor(easeOutCubic(simT) * 42);
+  for (let i = 0; i < numSpurs; i++) {
+    const u = i / 42;
+    const sx = startX + (endX - startX) * u + Math.sin(i * 19.7) * 14;
+    const sy = startY + (endY - startY) * u + Math.cos(i * 11.3) * 14;
+    ctx.fillStyle = u > 0.45 && u < 0.75 ? '#f43f5e' : '#f59e0b';
+    ctx.beginPath();
+    ctx.arc(sx, sy, 3.5 + u * 3, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Main Proton Track Line
+  ctx.strokeStyle = '#ffffff';
+  ctx.lineWidth = 4;
+  ctx.beginPath();
+  ctx.moveTo(startX, startY);
+  ctx.lineTo(endX, endY);
+  ctx.stroke();
+
+  // Complex DSB Callout Badge
+  if (breakActive) {
+    ctx.fillStyle = 'rgba(244, 63, 94, 0.2)';
+    ctx.strokeStyle = '#f43f5e';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(rx + 25, ry, 42, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#fda4af';
+    ctx.font = '700 15px "JetBrains Mono", monospace';
+    ctx.fillText('COMPLEX DSB + γ-H2AX FOCI', rx + 78, ry - 6);
+    ctx.fillStyle = '#e2e8f0';
+    ctx.font = '500 13px "JetBrains Mono", monospace';
+    ctx.fillText('Repaired via HR / Alt-EJ (t_1/2 ≈ 4–12h)', rx + 78, ry + 16);
+  }
+
+  // Bottom Summary Bar for Phase III
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.94)';
+  ctx.strokeStyle = 'rgba(16, 185, 129, 0.45)';
+  ctx.beginPath();
+  ctx.roundRect(140, 885, 1640, 110, 8);
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.fillStyle = '#10b981';
+  ctx.font = '700 19px "JetBrains Mono", monospace';
+  ctx.fillText('BIOLOGICAL HOMEOSTASIS: WHY 217,500 DAILY 14N(n,p)14C CAPTURES DO NOT HARM YOU AT SEA LEVEL', 175, 922);
+  ctx.fillStyle = '#e2e8f0';
+  ctx.font = '500 15px "JetBrains Mono", monospace';
+  ctx.fillText('• Geometric Dilution: Across 3.0×10¹³ nucleated cells (8% nuclear volume), only ~17,400 nuclei/day are struck (1 in 1.7 billion cells/day).', 175, 952);
+  ctx.fillStyle = '#94a3b8';
+  ctx.fillText('• Total Dose: 0.20 μSv/day at sea level (~4,000–8,000 complex DSBs/day body-wide), effortlessly cleared by ATM/HR repair & p53 quality control.', 175, 978);
+
+  ctx.restore();
+}
+
+// Master Pure Render Function: f(frame) -> Canvas State
+function renderFrame(frame) {
+  const t = frame / FPS;
+  drawBlueprintGrid(t);
+  drawTopHUD(t, frame);
+  drawPhase1Moderation(t);
+  drawPhase2ThermalCapture(t);
+  drawPhase3Microdosimetry(t);
+}
+
+// Playback & Scrubber Controller
+let currentFrame = 0;
+let isPlaying = true;
+const scrubber = document.getElementById('scrubber');
+const frameLabel = document.getElementById('frameLabel');
+const timeLabel = document.getElementById('timeLabel');
+const phaseLabel = document.getElementById('phaseLabel');
+const playBtn = document.getElementById('playBtn');
+const restartBtn = document.getElementById('restartBtn');
+
+function updateUI(frame) {
+  scrubber.value = frame;
+  frameLabel.textContent = `${String(frame).padStart(3, '0')} / ${TOTAL_FRAMES}`;
+  const sec = (frame / FPS).toFixed(2);
+  timeLabel.textContent = `${sec}s / 12.00s`;
+  if (frame < 240) phaseLabel.textContent = 'I. FAST MODERATION';
+  else if (frame < 450) phaseLabel.textContent = 'II. 1/v THERMAL CAPTURE';
+  else phaseLabel.textContent = 'III. MICRODOSIMETRIC SPLIT';
+}
+
+function tick() {
+  if (isPlaying) {
+    renderFrame(currentFrame);
+    updateUI(currentFrame);
+    currentFrame = (currentFrame + 1) % (TOTAL_FRAMES + 1);
+  }
+  requestAnimationFrame(tick);
+}
+
+playBtn.addEventListener('click', () => {
+  isPlaying = !isPlaying;
+  playBtn.textContent = isPlaying ? 'PAUSE' : 'PLAY';
+});
+
+restartBtn.addEventListener('click', () => {
+  currentFrame = 0;
+  renderFrame(currentFrame);
+  updateUI(currentFrame);
+});
+
+scrubber.addEventListener('input', (e) => {
+  isPlaying = false;
+  playBtn.textContent = 'PLAY';
+  currentFrame = parseInt(e.target.value, 10);
+  renderFrame(currentFrame);
+  updateUI(currentFrame);
+});
+
+// Expose window.seekToFrame(n) for Antigravity / Playwright / FFmpeg MP4 capture!
+window.seekToFrame = (f) => {
+  isPlaying = false;
+  currentFrame = clamp(f, 0, TOTAL_FRAMES);
+  renderFrame(currentFrame);
+  updateUI(currentFrame);
+};
+
+renderFrame(0);
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>

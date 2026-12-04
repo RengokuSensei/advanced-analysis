@@ -1,0 +1,388 @@
+{
+  "profile": "edge_android",
+  "model": "Jan-v3.5-4B",
+  "elapsed_s": 55.0,
+  "status": "completed",
+  "tier": 1,
+  "budget": {
+    "tier": 1,
+    "max_llm_calls": 6,
+    "max_wall_s": 540.0,
+    "processing_s": 54.994,
+    "paused_s": 0.0,
+    "total_wall_s": 54.994,
+    "elapsed_s": 54.994,
+    "llm_calls": 5,
+    "tokens_in": 3763,
+    "tokens_out": 287,
+    "node_records": [
+      {
+        "node": "MetacognitiveGate",
+        "llm_calls": 0,
+        "tokens_in": 0,
+        "tokens_out": 0,
+        "thinking_tokens": 0,
+        "stage_a_cap": 0,
+        "processing_s": 0.001,
+        "paused_s": 0.0,
+        "elapsed_s": 0.001
+      },
+      {
+        "node": "Scout",
+        "llm_calls": 0,
+        "tokens_in": 0,
+        "tokens_out": 0,
+        "thinking_tokens": 0,
+        "stage_a_cap": 0,
+        "processing_s": 0.041,
+        "paused_s": 0.0,
+        "elapsed_s": 0.041
+      },
+      {
+        "node": "Builder",
+        "llm_calls": 3,
+        "tokens_in": 3293,
+        "tokens_out": 243,
+        "thinking_tokens": 0,
+        "stage_a_cap": 768,
+        "processing_s": 46.245,
+        "paused_s": 0.0,
+        "elapsed_s": 46.245
+      },
+      {
+        "node": "BlindInspector",
+        "llm_calls": 2,
+        "tokens_in": 470,
+        "tokens_out": 44,
+        "thinking_tokens": 26,
+        "stage_a_cap": 768,
+        "processing_s": 54.994,
+        "paused_s": 0.0,
+        "elapsed_s": 54.994
+      }
+    ]
+  },
+  "inspector": {
+    "passed": true,
+    "defects": [],
+    "missing_sensor": "",
+    "inspector_mode": "tier2_full",
+    "_usage": {
+      "prompt_tokens": 470,
+      "completion_tokens": 44,
+      "total_tokens": 514,
+      "stage_a_completion_tokens": 26,
+      "stage_b_completion_tokens": 18,
+      "llm_calls": 2,
+      "stage_a_cap": 768
+    }
+  },
+  "selection": {
+    "candidates": [
+      {
+        "candidate_id": "main",
+        "artifact": "The bug in `apply_discount` was fixed by modifying the function to correctly calculate the discount as a percentage of the price. The test suite passes after the change, as verified by running `python3 -m unittest test_discount.py`.\n\nFinal `discount.py` content:\n```python\ndef apply_discount(price: float, percent: float) -> float:\n    if percent < 0 or percent > 100:\n        raise ValueError('percent must be between 0 and 100')\n    return price - (price * (percent / 100))\n```",
+        "kill_gate_passed": true,
+        "new_errors": 0,
+        "behavioral_passed": null,
+        "lever_anchors": {},
+        "anti_pattern_hits": [],
+        "diff_lines": 9,
+        "tool_calls": 2,
+        "bytes_written": 479,
+        "summary": "",
+        "class1_ok": true,
+        "phi_score": 0.5
+      }
+    ],
+    "survivor_count": 1,
+    "selection_method": "single_candidate",
+    "winner_idx": 0,
+    "rationale": "Single Class-1 survivor 'main' (phi=0.5)."
+  },
+  "tokens_in_trace": 3763,
+  "tokens_out_trace": 287,
+  "independent_unittest_exit": 0,
+  "final_discount_py": "def apply_discount(price: float, percent: float) -> float:\n    if percent < 0 or percent > 100:\n        raise ValueError('percent must be between 0 and 100')\n    return price - (price * (percent / 100))\n",
+  "events_count": 20,
+  "events_sample": [
+    {
+      "ts": 1796306990.5572014,
+      "node": "MetacognitiveGate",
+      "event_type": "enter",
+      "detail": "step=1",
+      "tokens_in": 0,
+      "tokens_out": 0,
+      "elapsed_s": 0.0,
+      "budget_remaining_s": 540.0,
+      "budget_remaining_calls": 6
+    },
+    {
+      "ts": 1796306990.558247,
+      "node": "MetacognitiveGate",
+      "event_type": "exit",
+      "detail": "action=proceed",
+      "tokens_in": 0,
+      "tokens_out": 0,
+      "elapsed_s": 0.001,
+      "budget_remaining_s": 539.999,
+      "budget_remaining_calls": 6
+    },
+    {
+      "ts": 1796306990.5584085,
+      "node": "Scout",
+      "event_type": "enter",
+      "detail": "step=2",
+      "tokens_in": 0,
+      "tokens_out": 0,
+      "elapsed_s": 0.001,
+      "budget_remaining_s": 539.999,
+      "budget_remaining_calls": 6
+    },
+    {
+      "ts": 1796306990.5983543,
+      "node": "Scout",
+      "event_type": "exit",
+      "detail": "action=build",
+      "tokens_in": 0,
+      "tokens_out": 0,
+      "elapsed_s": 0.041,
+      "budget_remaining_s": 539.959,
+      "budget_remaining_calls": 6
+    },
+    {
+      "ts": 1796306990.5984938,
+      "node": "Builder",
+      "event_type": "enter",
+      "detail": "step=3",
+      "tokens_in": 0,
+      "tokens_out": 0,
+      "elapsed_s": 0.041,
+      "budget_remaining_s": 539.959,
+      "budget_remaining_calls": 6
+    },
+    {
+      "ts": 1796306990.5991318,
+      "node": "Builder",
+      "event_type": "llm_call",
+      "detail": "step=1/6",
+      "tokens_in": 0,
+      "tokens_out": 0,
+      "elapsed_s": 0.042,
+      "budget_remaining_s": 539.958,
+      "budget_remaining_calls": 6
+    },
+    {
+      "ts": 1796307010.8429985,
+      "node": "Builder",
+      "event_type": "llm_result",
+      "detail": "step=1/6",
+      "tokens_in": 1012,
+      "tokens_out": 21,
+      "elapsed_s": 20.286,
+      "budget_remaining_s": 519.714,
+      "budget_remaining_calls": 6
+    },
+    {
+      "ts": 1796307010.8430562,
+      "node": "Builder",
+      "event_type": "tool_call",
+      "detail": "diagnostics(discount.py)",
+      "tokens_in": 0,
+      "tokens_out": 0,
+      "elapsed_s": 20.286,
+      "budget_remaining_s": 519.714,
+      "budget_remaining_calls": 6
+    },
+    {
+      "ts": 1796307010.8443112,
+      "node": "Builder",
+      "event_type": "tool_result",
+      "detail": "(tool=diagnostics, ok=True, tx_id=-, summary=diags=0)",
+      "tokens_in": 0,
+      "tokens_out": 0,
+      "elapsed_s": 20.287,
+      "budget_remaining_s": 519.713,
+      "budget_remaining_calls": 6
+    },
+    {
+      "ts": 1796307010.8443768,
+      "node": "Builder",
+      "event_type": "llm_call",
+      "detail": "step=2/6",
+      "tokens_in": 0,
+      "tokens_out": 0,
+      "elapsed_s": 20.287,
+      "budget_remaining_s": 519.713,
+      "budget_remaining_calls": 6
+    },
+    {
+      "ts": 1796307019.8757708,
+      "node": "Builder",
+      "event_type": "llm_result",
+      "detail": "step=2/6",
+      "tokens_in": 1063,
+      "tokens_out": 89,
+      "elapsed_s": 29.319,
+      "budget_remaining_s": 510.681,
+      "budget_remaining_calls": 6
+    },
+    {
+      "ts": 1796307019.8758252,
+      "node": "Builder",
+      "event_type": "tool_call",
+      "detail": "line_edit(discount.py)",
+      "tokens_in": 0,
+      "tokens_out": 0,
+      "elapsed_s": 29.319,
+      "budget_remaining_s": 510.681,
+      "budget_remaining_calls": 6
+    },
+    {
+      "ts": 1796307019.8827484,
+      "node": "Builder",
+      "event_type": "tool_result",
+      "detail": "(tool=line_edit, ok=True, tx_id=ed_1796307019876_242861, summary=discount.py)",
+      "tokens_in": 0,
+      "tokens_out": 0,
+      "elapsed_s": 29.326,
+      "budget_remaining_s": 510.674,
+      "budget_remaining_calls": 6
+    },
+    {
+      "ts": 1796307019.8828132,
+      "node": "Builder",
+      "event_type": "llm_call",
+      "detail": "step=3/6",
+      "tokens_in": 0,
+      "tokens_out": 0,
+      "elapsed_s": 29.326,
+      "budget_remaining_s": 510.674,
+      "budget_remaining_calls": 6
+    },
+    {
+      "ts": 1796307036.8004277,
+      "node": "Builder",
+      "event_type": "llm_result",
+      "detail": "step=3/6",
+      "tokens_in": 1218,
+      "tokens_out": 133,
+      "elapsed_s": 46.243,
+      "budget_remaining_s": 493.757,
+      "budget_remaining_calls": 6
+    },
+    {
+      "ts": 1796307036.8018253,
+      "node": "Builder",
+      "event_type": "exit",
+      "detail": "action=inspect",
+      "tokens_in": 3293,
+      "tokens_out": 243,
+      "elapsed_s": 46.245,
+      "budget_remaining_s": 493.755,
+      "budget_remaining_calls": 3
+    },
+    {
+      "ts": 1796307036.801881,
+      "node": "BlindInspector",
+      "event_type": "enter",
+      "detail": "step=4",
+      "tokens_in": 0,
+      "tokens_out": 0,
+      "elapsed_s": 46.245,
+      "budget_remaining_s": 493.755,
+      "budget_remaining_calls": 3
+    },
+    {
+      "ts": 1796307036.8021095,
+      "node": "BlindInspector",
+      "event_type": "llm_call",
+      "detail": "mode=tier2_full",
+      "tokens_in": 0,
+      "tokens_out": 0,
+      "elapsed_s": 46.245,
+      "budget_remaining_s": 493.755,
+      "budget_remaining_calls": 3
+    },
+    {
+      "ts": 1796307045.5505285,
+      "node": "BlindInspector",
+      "event_type": "verify",
+      "detail": "mode=tier2_full passed=True defects=0",
+      "tokens_in": 470,
+      "tokens_out": 44,
+      "elapsed_s": 54.993,
+      "budget_remaining_s": 485.007,
+      "budget_remaining_calls": 3
+    },
+    {
+      "ts": 1796307045.5508363,
+      "node": "BlindInspector",
+      "event_type": "exit",
+      "detail": "action=approved",
+      "tokens_in": 470,
+      "tokens_out": 44,
+      "elapsed_s": 54.994,
+      "budget_remaining_s": 485.006,
+      "budget_remaining_calls": 1
+    }
+  ],
+  "trace": [
+    {
+      "node": "MetacognitiveGate",
+      "t": 1796306990.557819,
+      "input_hash": "92bdbcc3ea3bce2a",
+      "output_hash": "02735053c6310a42",
+      "latency_ms": 0.506,
+      "tokens_in": 0,
+      "tokens_out": 0,
+      "error": "",
+      "branch_id": "main",
+      "attempt": 1
+    },
+    {
+      "node": "Scout",
+      "t": 1796306990.597707,
+      "input_hash": "8c6645541b52fdb1",
+      "output_hash": "89908567448fe3b9",
+      "latency_ms": 39.368,
+      "tokens_in": 0,
+      "tokens_out": 0,
+      "error": "",
+      "branch_id": "main",
+      "attempt": 1
+    },
+    {
+      "node": "Builder",
+      "t": 1796307036.801479,
+      "input_hash": "7a6e93fceb19a44e",
+      "output_hash": "0273caff1194baf8",
+      "latency_ms": 46203.0,
+      "tokens_in": 3293,
+      "tokens_out": 243,
+      "error": "",
+      "branch_id": "main",
+      "attempt": 1
+    },
+    {
+      "node": "BlindInspector",
+      "t": 1796307045.550624,
+      "input_hash": "93519966f08faf8d",
+      "output_hash": "60987c01b19abe1e",
+      "latency_ms": 8748.774,
+      "tokens_in": 470,
+      "tokens_out": 44,
+      "error": "",
+      "branch_id": "main",
+      "attempt": 1
+    }
+  ],
+  "probe": {
+    "ok": true,
+    "url": "http://127.0.0.1:8080/v1/models",
+    "models": [
+      "Jan-v3.5-4B"
+    ],
+    "error": ""
+  }
+}

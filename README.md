@@ -1,0 +1,118 @@
+# ADVANCED ANALYSIS
+
+An environment-aware, domain-compiling multi-agent reasoning and execution framework designed for **Linux, Windows, Android (Termux), Web, and Cloud**.
+
+**Core principle:** Zero mandatory third-party dependencies (`dependencies = []` in [pyproject.toml](pyproject.toml), pure Python `>=3.10` stdlib across core orchestration, HTTP/SSE server, security perimeter, and workspace tools) with single-file offline web control and modular OpenAI-compatible adapters (`Jan`, `llama-server`, `Ollama`, or Cloud endpoints).
+
+---
+
+## Architecture Highlights
+
+* **Async Core Kernel (`advanced_analysis/core/`):**
+  * `Flow` / `Node` / `RuntimeContext` with per-loop `asyncio.Semaphore(max_concurrent_llm)` (default `1` for local single-slot servers) and cooperative `CancelToken` cancellation.
+  * `SharedStore`: per-namespace atomic commits, JSON-serializable state checkpointing (`state_dict()` / `load_state_dict()`), and immutable append-only trace entries (`node`, `t`, `input_hash`, `output_hash`, `latency_ms`, `tokens_in`, `tokens_out`, `error`, `branch_id`, `attempt`).
+  * **Zero-Context `BlindInspector` (`InspectorNode`):** structural `ContextView` allow/deny key filtering guarantees auditors never see `Builder` chain-of-thought or raw tool history.
+  * `ProgressEvent` + coalesced stderr `StepTicker` for live telemetry.
+* **Safety & Reversible Workspace Substrate (`advanced_analysis/safety/`, `advanced_analysis/tools/`):**
+  * **`ShellGuard`:** fail-closed command & `argv` static analyzer (`ALLOW` / `ASK` / `BLOCK`) with interpreter boundary enforcement, OS/Android protected path guards, and single-use SHA-256 approval tokens bound to `(normalized_command, cwd, requires_root)`.
+  * **Workspace-Jailed Filesystem & `/undo` (`fs_tools`, `audit.py`):** `Path.resolve()` canonical workspace confinement, optimistic `content_hash` locking, atomic temp-write + `fsync` + `os.replace`, `<=20 MB` per-file snapshot backups, non-invasive git plumbing checkpoints (`refs/aa-checkpoints/*`), and cross-FS-safe `undo`.
+  * **Baseline-Diffing Diagnostics (`diagnostics.py`):** deterministic issue identity normalization + `collections.Counter` diffing across Python (`ast`, `ruff`, `pyright`), JavaScript (`node --check`), inline `<script>` blocks in `.html`, JSON, TOML, and shell scripts.
+* **Domain-Compiling Council (`advanced_analysis/reasoner/`):**
+  * **Tier 0 (`MetacognitiveGateNode`):** single-call fast path (supports optional `--fast-url` / `--fast-model` with 2s fallback probe).
+  * **Tier 1 (`Scout` → `Builder` → `BlindInspector` → `Refiner`):** deterministic workspace/media probing, advisory tool-scope narrowing (omits `search_files`/`glob` on pure planning/advice tasks), fuzzy duplicate-call loop breaker, reserve-slot cutoffs, Class-1 diagnostic + behavioral fast-inspector gate (`tier1_fast`), and regression-guarded `Refiner`.
+  * **Tier 2 (`FrameAuditor` → optional `AxiomBreaker`):** detects hidden frame conflicts, triggers pre-compile **Circuit Breaker** human clarification on expensive/irreversible conflicts, compiles validated domain `PhiSpec` rubrics (`domain_levers` summing to `1.0`, `kill_gates`, `"Holds under <frame>; if you meant <other frame>, <consequence>."` boundary statements), and scores deterministically via lexicographic `Selector`.
+  * **`BudgetTracker`:** enforces per-tier LLM call and active processing-time limits at node boundaries while excluding human HITL pause wait time (`processing_s` vs `paused_s`).
+
+---
+
+## Quick Start & CLI (`aa`)
+
+Run directly from the repository root (`python3 -m advanced_analysis.cli ...`) or install in editable mode (`pip install -e . --no-build-isolation`) to use the `aa` entrypoint:
+
+```bash
+# Check OS environment, available tools, and backend connectivity
+python3 -m advanced_analysis.cli doctor
+
+# Probe an OpenAI-compatible inference server (Jan default: http://127.0.0.1:1337/v1)
+python3 -m advanced_analysis.cli probe --url http://127.0.0.1:1337/v1
+
+# Run the offline unit test suite (pure stdlib)
+python3 -m unittest discover -s tests -v
+```
+
+### Running & Resuming Tasks
+
+```bash
+# Tier 1 default (stealth output + optional 1-line Boundary statement)
+python3 -m advanced_analysis.cli run "Fix calc.py and run unittest" --root .
+
+# Include a structured Engine Receipt with per-node metrics and Confidence rating
+python3 -m advanced_analysis.cli run "Fix calc.py" --root . --receipt
+
+# Non-interactive CI/script mode (returns exit code 75 on HITL pause)
+python3 -m advanced_analysis.cli run "Check app.py" --root . --non-interactive
+
+# Inspect recent runs / unresolved pauses and resume cleanly
+python3 -m advanced_analysis.cli status --root .
+python3 -m advanced_analysis.cli resume "$(python3 -m advanced_analysis.cli status --root . --last-pause --id-only)" --root . --approve
+
+# Tier 2 / Heavy mode (requires Qwen3.5-9B+ loaded or dedicated --tier2-url)
+python3 -m advanced_analysis.cli run "Design streaming CSV aggregator agg.py" --root . --heavy --tier 2 --receipt
+
+# List or revert audited file mutations
+python3 -m advanced_analysis.cli undo --root . --list
+python3 -m advanced_analysis.cli undo --root .
+```
+
+---
+
+## Local HTTP/SSE Daemon & Offline Web UI (`aa serve`)
+
+Start the stdlib `ThreadingHTTPServer` control plane and single-file Web UI ([advanced_analysis/web/index.html](advanced_analysis/web/index.html)):
+
+```bash
+python3 -m advanced_analysis.cli serve --workspace . --host 127.0.0.1 --port 8765
+```
+
+Open `http://127.0.0.1:8765/` and paste the one-time Bearer token printed to `stderr` (or configured via `AA_API_TOKEN`).
+
+### Security Perimeter
+
+* **Loopback-Locked by Default:** binds strictly to `127.0.0.1:8765` unless `--host` is explicitly overridden. Fixed `workspace_root` is bound at startup and rejected (`403`) if passed in any HTTP request body.
+* **DNS Rebinding & Origin Protection:** validates `Host` against loopback hosts (`403` on mismatch) and checks `Origin` against loopback origins plus explicit `--allow-origin <url>` flags (for connecting static web frontends such as GitHub Pages).
+* **Bearer Token Discipline:** required on all `/api/*` routes (`Authorization: Bearer <token>`), forbidden in URL query strings (`401`), stored in browser `sessionStorage` only (zero `localStorage`, zero cookies), and cleared automatically on any `401`.
+* **Strict CSP & XSS-Safe DOM:** every `GET /` response generates a unique cryptographic nonce (`default-src 'none'; script-src 'nonce-<n>'; style-src 'nonce-<n>'; connect-src 'self' ...; base-uri 'none'; frame-ancestors 'none'`). All model/tool outputs render via `textContent` and DOM nodes (zero `innerHTML` sinks).
+* **Operational Guardrails:** single-run default concurrency (`AA_MAX_CONCURRENT_RUNS=1`, `429 run_in_progress`), cooperative `CancelToken` (`status="interrupted"` trace persistence + `abort` SSE frame), `Last-Event-ID` SSE replay buffer (200 events + 15s keepalive heartbeats), workspace-jailed `/api/undo` (`403` on path escape), and `SIGINT`/`SIGTERM` graceful shutdown.
+
+### HTTP / SSE Endpoints
+
+| Endpoint | Auth | Purpose |
+| :--- | :---: | :--- |
+| `GET /` | Public | Serves `web/index.html` with per-response CSP nonce |
+| `GET /api/health` | Bearer | Reports `tier1`, `tier2` availability/reason, pending `pauses`, `active_run_id`, `version` |
+| `POST /api/run` | Bearer | Starts a background council run (`202`), or returns `429` if busy |
+| `GET /api/stream/<run_id>` | Bearer | Streams `progress`, `pause`, `abort`, `done`, `shutdown` SSE events + `Last-Event-ID` replay |
+| `POST /api/cancel/<run_id>` | Bearer | Sets cooperative `CancelToken` and interrupts cleanly at boundary |
+| `POST /api/resume/<pause_id>` | Bearer | Resumes a `circuit_breaker` (`answer`) or `shell_approval` (`approve`) pause |
+| `GET /api/status` | Bearer | Returns recent runs, pending pauses, `/undo` transactions, and optional `receipt`/`stealth` |
+| `POST /api/undo` | Bearer | Reverts audited workspace transaction (`403` on any escaped path) |
+
+---
+
+## Platform Support & Verified Model Tiering
+
+* **Tier 1 (`Jan-v3.5-4B` — Validated on Local 4 GB VRAM):** Tested end-to-end for bounded workspace edits, `Scout` probing, and `BlindInspector` verification. In Step 5.6 held-out 4B coding ablations: `plain_fixed` **0/2** → `plain_with_scout` **1/2** → `council_t1` **2/2**.
+* **Tier 2 (`--heavy` `Qwen3.5-9B` or Dedicated Tier 2 Backend):** `Jan-v3.5-4B` scored **0/4** recall on Table B silent frame-flip probes and is locked out of Tier 2 on default 4B configs (never hot-swaps models mid-request on single-slot 4 GB servers). On `Qwen3.5-9B`, Tier 2 achieved **2/2** valid `frame_flip_correct` + non-fallback `boundary_statement` outputs on conflicting prompts, including a streaming CSV aggregator passing independent `tracemalloc` verification (`1.066 MB` peak < `5 MB` cap, `max_diff=0.0` on a 200k-row synthetic CSV).
+* **Android (`edge_android` / Termux):** Path-verified across `$PREFIX/tmp` / `$TMPDIR` and `shutil.which("sh")` with zero hardcoded `/tmp` or `/bin/bash`; real on-device Termux runtime remains unverified.
+* **Loopback Proxy Handling:** `open_url_loopback_safe` automatically bypasses container/host `HTTP_PROXY` / `HTTPS_PROXY` environment variables on loopback endpoints (`127.0.0.1`, `localhost`, `::1`).
+
+---
+
+## Repository Layout
+
+* [advanced_analysis/](advanced_analysis/) — Pure-stdlib framework (`config`, `core`, `llm`, `tools`, `safety`, `reasoner`, `server`, `cli`, `web/index.html`).
+* [.agents/skills/advanced-analysis/](.agents/skills/advanced-analysis/) — Installable v7.0 orchestration skill (`SKILL.md`) and trace references.
+* [scripts/](scripts/) — Local `llama-server` / Termux launch helpers (`serve_jan.sh`, `serve_termux.sh`) and verification harnesses.
+* [tests/](tests/) — Offline unit & regression suites (`python3 -m unittest discover -s tests -v`) + `tests/fixtures/` captures.
+* [examples/](examples/) — Reference deliverables (including `neutron_capture_microdosimetry.html`).
+* [archive/](archive/) — Earlier v0.1 / v6.0 drafts kept for architectural reference.

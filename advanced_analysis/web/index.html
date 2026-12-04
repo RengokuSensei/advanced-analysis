@@ -1,0 +1,928 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ADVANCED ANALYSIS — Local Control Plane</title>
+  <style nonce="__AA_CSP_NONCE__">
+    :root {
+      --bg: #0f1419;
+      --panel: #161d26;
+      --panel-alt: #1d2733;
+      --border: #2b3847;
+      --text: #e6edf3;
+      --muted: #91a1b3;
+      --accent: #3fb950;
+      --accent-2: #58a6ff;
+      --warn: #d29922;
+      --danger: #f85149;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      line-height: 1.5;
+    }
+    header {
+      padding: 16px 20px;
+      border-bottom: 1px solid var(--border);
+      background: var(--panel);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    header h1 {
+      margin: 0;
+      font-size: 1.08rem;
+      letter-spacing: 0.04em;
+    }
+    .subhead {
+      font-size: 0.82rem;
+      color: var(--muted);
+    }
+    main {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 18px 16px 40px;
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 16px;
+    }
+    @media (min-width: 900px) {
+      .grid-two {
+        display: grid;
+        grid-template-columns: 1.35fr 1fr;
+        gap: 16px;
+      }
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+    }
+    .card h2 {
+      margin: 0 0 12px;
+      font-size: 0.96rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--accent-2);
+    }
+    .row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+    }
+    .col {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    label {
+      font-size: 0.85rem;
+      color: var(--muted);
+    }
+    input[type="text"], input[type="password"], input[type="url"], textarea {
+      width: 100%;
+      background: var(--panel-alt);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 10px;
+      font-family: var(--mono);
+      font-size: 0.88rem;
+    }
+    textarea {
+      min-height: 92px;
+      resize: vertical;
+      font-family: var(--sans);
+      font-size: 0.95rem;
+    }
+    button {
+      background: var(--accent-2);
+      color: #0b1117;
+      border: none;
+      border-radius: 6px;
+      padding: 8px 14px;
+      font-weight: 600;
+      font-size: 0.88rem;
+      cursor: pointer;
+    }
+    button:hover:not(:disabled) { filter: brightness(1.08); }
+    button:disabled { opacity: 0.48; cursor: not-allowed; }
+    button.secondary { background: var(--panel-alt); color: var(--text); border: 1px solid var(--border); }
+    button.danger { background: var(--danger); color: #fff; }
+    button.warn { background: var(--warn); color: #111; }
+    button.success { background: var(--accent); color: #07130a; }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      font-family: var(--mono);
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .badge.ok { color: var(--accent); border-color: rgba(63, 185, 80, 0.45); }
+    .badge.warn { color: var(--warn); border-color: rgba(210, 153, 34, 0.5); }
+    .badge.err { color: var(--danger); border-color: rgba(248, 81, 73, 0.5); }
+    .tier-group {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin: 10px 0;
+    }
+    .tier-opt {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 10px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--panel-alt);
+      color: var(--text);
+      font-size: 0.88rem;
+    }
+    .tier-opt.disabled-opt {
+      opacity: 0.56;
+    }
+    .reason-hint {
+      font-size: 0.8rem;
+      color: var(--warn);
+      margin-top: 4px;
+    }
+    pre.box {
+      margin: 0;
+      padding: 12px;
+      background: #0b1016;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font-family: var(--mono);
+      font-size: 0.82rem;
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 320px;
+      overflow-y: auto;
+    }
+    .timeline-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      max-height: 280px;
+      overflow-y: auto;
+      padding: 8px;
+      background: #0b1016;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+    }
+    .tl-item {
+      font-family: var(--mono);
+      font-size: 0.8rem;
+      border-left: 3px solid var(--accent-2);
+      padding-left: 8px;
+    }
+    .tl-item.abort { border-left-color: var(--danger); }
+    .tl-item.pause { border-left-color: var(--warn); }
+    .tl-item.done { border-left-color: var(--accent); }
+    .kv-grid {
+      display: grid;
+      grid-template-columns: 90px 1fr;
+      gap: 6px 10px;
+      font-family: var(--mono);
+      font-size: 0.82rem;
+      background: #0b1016;
+      padding: 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      margin: 8px 0;
+    }
+    .kv-k { color: var(--muted); }
+    .tx-row {
+      border: 1px solid var(--border);
+      background: var(--panel-alt);
+      border-radius: 6px;
+      padding: 10px;
+      margin-bottom: 8px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .tx-meta {
+      font-family: var(--mono);
+      font-size: 0.8rem;
+    }
+    .hidden { display: none; }
+    details summary {
+      cursor: pointer;
+      color: var(--accent-2);
+      font-weight: 600;
+      margin-bottom: 8px;
+    }
+    .error-banner {
+      padding: 8px 12px;
+      border-radius: 6px;
+      border: 1px solid rgba(248, 81, 73, 0.5);
+      background: rgba(248, 81, 73, 0.12);
+      color: var(--danger);
+      font-size: 0.86rem;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>ADVANCED ANALYSIS</h1>
+      <div class="subhead">Offline-safe Local &amp; Termux Control Plane</div>
+    </div>
+    <div class="row">
+      <span id="connBadge" class="badge">Disconnected</span>
+      <span id="activeRunBadge" class="badge hidden"></span>
+      <button id="refreshHealthBtn" class="secondary" type="button">Refresh Health</button>
+    </div>
+  </header>
+
+  <main>
+    <section class="card" id="authCard">
+      <h2>Daemon Connection &amp; Bearer Token</h2>
+      <div class="row">
+        <div class="col">
+          <label for="serverUrlInput">Server URL</label>
+          <input id="serverUrlInput" type="url" placeholder="http://127.0.0.1:8765" />
+        </div>
+        <div class="col">
+          <label for="tokenInput">Bearer Token (stored in sessionStorage only)</label>
+          <input id="tokenInput" type="password" placeholder="Paste startup token" autocomplete="off" />
+        </div>
+        <div class="row">
+          <button id="connectBtn" type="button">Connect</button>
+          <button id="clearTokenBtn" class="secondary" type="button">Clear Token</button>
+        </div>
+      </div>
+      <div id="authNotice" class="error-banner hidden"></div>
+    </section>
+
+    <div class="grid-two">
+      <section class="card">
+        <h2>Task Dispatch</h2>
+        <div class="col">
+          <label for="taskInput">Prompt / Task</label>
+          <textarea id="taskInput" placeholder="Describe the task for the multi-agent council..."></textarea>
+        </div>
+
+        <div class="tier-group" id="tierGroup">
+          <label class="tier-opt">
+            <input type="radio" name="tierSelect" value="auto" checked />
+            <span>Auto (Policy-Routed)</span>
+          </label>
+          <label class="tier-opt">
+            <input type="radio" name="tierSelect" value="0" />
+            <span>Tier 0 (Fast Direct)</span>
+          </label>
+          <label class="tier-opt" id="tier1Label">
+            <input type="radio" name="tierSelect" value="1" />
+            <span id="tier1Text">Tier 1 (Local 4B — Validated)</span>
+          </label>
+          <label class="tier-opt" id="tier2Label">
+            <input type="radio" name="tierSelect" value="2" id="tier2Radio" />
+            <span id="tier2Text">Tier 2 (--heavy 9B / Cloud — Experimental on Local 4GB)</span>
+          </label>
+          <div id="tier2Reason" class="reason-hint hidden"></div>
+        </div>
+
+        <div class="row">
+          <label class="row">
+            <input id="frontierCheckbox" type="checkbox" />
+            <span>Enable Frontier AxiomBreaker</span>
+          </label>
+          <button id="runBtn" class="success" type="button">Run Task</button>
+          <button id="cancelBtn" class="danger hidden" type="button">Cancel Run</button>
+        </div>
+        <div id="runErrorBanner" class="error-banner hidden"></div>
+      </section>
+
+      <section class="card">
+        <h2>Live SSE Progress</h2>
+        <div class="row">
+          <span id="nodePill" class="badge">Idle</span>
+          <span id="stepPill" class="badge">Step: -</span>
+          <span id="budgetPill" class="badge">Budget: -</span>
+        </div>
+        <div class="timeline-list" id="timelineList"></div>
+      </section>
+    </div>
+
+    <section class="card hidden" id="circuitBreakerCard">
+      <h2>Circuit Breaker — Frame Conflict</h2>
+      <p id="cbQuestion"></p>
+      <div id="cbPackets"></div>
+      <div class="row">
+        <input id="cbAnswerInput" type="text" placeholder="Enter your chosen frame / clarification..." />
+        <button id="cbSubmitBtn" class="warn" type="button">Resume With Answer</button>
+      </div>
+    </section>
+
+    <section class="card hidden" id="shellApprovalCard">
+      <h2>ShellGuard Approval Required</h2>
+      <div class="kv-grid">
+        <span class="kv-k">Command</span><span id="sgCommand"></span>
+        <span class="kv-k">CWD</span><span id="sgCwd"></span>
+        <span class="kv-k">Digest</span><span id="sgDigest"></span>
+      </div>
+      <div class="row">
+        <button id="sgApproveBtn" class="warn" type="button">Approve Exact Digest</button>
+        <button id="sgDenyBtn" class="secondary" type="button">Dismiss</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Stealth Output</h2>
+      <pre id="stealthOutput" class="box">No run executed yet.</pre>
+      <details id="receiptDrawer">
+        <summary>Engine Receipt &amp; Trace Summary</summary>
+        <pre id="receiptOutput" class="box">No receipt loaded yet.</pre>
+      </details>
+    </section>
+
+    <section class="card">
+      <div class="row">
+        <h2>Workspace Undo History</h2>
+        <button id="refreshHistoryBtn" class="secondary" type="button">Refresh History</button>
+      </div>
+      <div id="undoStatusBanner" class="error-banner hidden"></div>
+      <div id="undoList"></div>
+    </section>
+  </main>
+
+  <script nonce="__AA_CSP_NONCE__">
+    (() => {
+      "use strict";
+
+      const TOKEN_KEY = "aa_bearer_token";
+      const URL_KEY = "aa_server_url";
+
+      const el = (id) => document.getElementById(id);
+      const serverUrlInput = el("serverUrlInput");
+      const tokenInput = el("tokenInput");
+      const connectBtn = el("connectBtn");
+      const clearTokenBtn = el("clearTokenBtn");
+      const refreshHealthBtn = el("refreshHealthBtn");
+      const refreshHistoryBtn = el("refreshHistoryBtn");
+      const authNotice = el("authNotice");
+      const connBadge = el("connBadge");
+      const activeRunBadge = el("activeRunBadge");
+
+      const taskInput = el("taskInput");
+      const tier1Text = el("tier1Text");
+      const tier2Label = el("tier2Label");
+      const tier2Radio = el("tier2Radio");
+      const tier2Text = el("tier2Text");
+      const tier2Reason = el("tier2Reason");
+      const frontierCheckbox = el("frontierCheckbox");
+      const runBtn = el("runBtn");
+      const cancelBtn = el("cancelBtn");
+      const runErrorBanner = el("runErrorBanner");
+
+      const nodePill = el("nodePill");
+      const stepPill = el("stepPill");
+      const budgetPill = el("budgetPill");
+      const timelineList = el("timelineList");
+
+      const circuitBreakerCard = el("circuitBreakerCard");
+      const cbQuestion = el("cbQuestion");
+      const cbPackets = el("cbPackets");
+      const cbAnswerInput = el("cbAnswerInput");
+      const cbSubmitBtn = el("cbSubmitBtn");
+
+      const shellApprovalCard = el("shellApprovalCard");
+      const sgCommand = el("sgCommand");
+      const sgCwd = el("sgCwd");
+      const sgDigest = el("sgDigest");
+      const sgApproveBtn = el("sgApproveBtn");
+      const sgDenyBtn = el("sgDenyBtn");
+
+      const stealthOutput = el("stealthOutput");
+      const receiptOutput = el("receiptOutput");
+      const undoStatusBanner = el("undoStatusBanner");
+      const undoList = el("undoList");
+
+      let activeRunId = null;
+      let currentPause = null;
+      let streamController = null;
+      let lastEventId = 0;
+
+      function getBaseUrl() {
+        const val = serverUrlInput.value.trim().replace(/\/+$/, "");
+        if (val) return val;
+        if (window.location && window.location.protocol.startsWith("http")) {
+          return window.location.origin;
+        }
+        return "http://127.0.0.1:8765";
+      }
+
+      function getToken() {
+        return sessionStorage.getItem(TOKEN_KEY) || "";
+      }
+
+      function setToken(tok) {
+        if (tok) {
+          sessionStorage.setItem(TOKEN_KEY, tok);
+        } else {
+          sessionStorage.removeItem(TOKEN_KEY);
+        }
+      }
+
+      function showBanner(node, message) {
+        if (!message) {
+          node.textContent = "";
+          node.classList.add("hidden");
+        } else {
+          node.textContent = message;
+          node.classList.remove("hidden");
+        }
+      }
+
+      function handleUnauthorized() {
+        setToken("");
+        tokenInput.value = "";
+        connBadge.textContent = "Auth Required (401)";
+        connBadge.className = "badge err";
+        showBanner(authNotice, "Bearer token rejected or expired (401). Please re-enter token.");
+        tokenInput.focus();
+      }
+
+      async function apiFetch(path, options = {}) {
+        const tok = getToken();
+        if (!tok) {
+          throw new Error("Missing Bearer token.");
+        }
+        const headers = new Headers(options.headers || {});
+        headers.set("Authorization", "Bearer " + tok);
+        if (options.body && !headers.has("Content-Type")) {
+          headers.set("Content-Type", "application/json");
+        }
+        const resp = await fetch(getBaseUrl() + path, {
+          ...options,
+          headers,
+          credentials: "omit",
+        });
+        if (resp.status === 401) {
+          handleUnauthorized();
+          throw new Error("Unauthorized (401)");
+        }
+        return resp;
+      }
+
+      function appendTimelineRow(kind, text) {
+        const row = document.createElement("div");
+        row.className = "tl-item " + kind;
+        row.textContent = text;
+        timelineList.appendChild(row);
+        while (timelineList.childNodes.length > 200) {
+          timelineList.removeChild(timelineList.firstChild);
+        }
+        timelineList.scrollTop = timelineList.scrollHeight;
+      }
+
+      function renderPendingPause(pause) {
+        currentPause = pause || null;
+        circuitBreakerCard.classList.add("hidden");
+        shellApprovalCard.classList.add("hidden");
+        if (!pause) return;
+        const kind = pause.kind || "";
+        if (kind === "shell_approval") {
+          const details = pause.approval_details || {};
+          sgCommand.textContent = String(details.normalized_command || pause.prompt_to_user || "");
+          sgCwd.textContent = String(details.cwd || "");
+          sgDigest.textContent = details.digest ? ("sha256:" + String(details.digest)) : "-";
+          shellApprovalCard.classList.remove("hidden");
+        } else {
+          cbQuestion.textContent = String(pause.prompt_to_user || "Clarification needed to lock frame.");
+          cbPackets.replaceChildren();
+          cbAnswerInput.value = "";
+          circuitBreakerCard.classList.remove("hidden");
+        }
+      }
+
+      async function loadHealth() {
+        try {
+          const resp = await apiFetch("/api/health");
+          if (!resp.ok) {
+            const err = await resp.json().catch(() => ({}));
+            throw new Error(err.error || ("HTTP " + resp.status));
+          }
+          const h = await resp.json();
+          showBanner(authNotice, "");
+          const t1 = h.tier1 || {};
+          const t2 = h.tier2 || {};
+          connBadge.textContent = "Connected v" + String(h.version || "?") + (t1.available ? " (Ready)" : " (LLM Offline)");
+          connBadge.className = "badge " + (t1.available ? "ok" : "warn");
+
+          tier1Text.textContent = "Tier 1 (Local 4B \u2014 Validated) [" + String(t1.model || "Jan-v3.5-4B") + "]";
+          if (t2.available) {
+            tier2Radio.disabled = false;
+            tier2Label.classList.remove("disabled-opt");
+            tier2Label.removeAttribute("title");
+            tier2Text.textContent = "Tier 2 (--heavy 9B / Cloud \u2014 Experimental on Local 4GB) [" + String(t2.model || "heavy") + "]";
+            tier2Reason.textContent = "";
+            tier2Reason.classList.add("hidden");
+          } else {
+            tier2Radio.disabled = true;
+            if (tier2Radio.checked) {
+              document.querySelector('input[name="tierSelect"][value="auto"]').checked = true;
+            }
+            const reasonTxt = String(t2.reason || "Tier 2 requires --heavy or dedicated backend.");
+            tier2Label.classList.add("disabled-opt");
+            tier2Label.title = reasonTxt;
+            tier2Text.textContent = "Tier 2 (--heavy 9B / Cloud \u2014 Experimental on Local 4GB) [Disabled]";
+            tier2Reason.textContent = reasonTxt;
+            tier2Reason.classList.remove("hidden");
+          }
+
+          if (h.active_run_id) {
+            setActiveRun(h.active_run_id);
+          } else {
+            setActiveRun(null);
+          }
+          return h;
+        } catch (err) {
+          connBadge.textContent = "Disconnected";
+          connBadge.className = "badge err";
+          showBanner(authNotice, String(err.message || err));
+          return null;
+        }
+      }
+
+      async function loadStatus(txId = "", runId = "") {
+        try {
+          const params = new URLSearchParams();
+          if (txId) params.set("tx_id", txId);
+          if (runId) params.set("run_id", runId);
+          const q = params.toString() ? ("?" + params.toString()) : "";
+          const resp = await apiFetch("/api/status" + q);
+          if (!resp.ok) return;
+          const st = await resp.json();
+
+          if (st.stealth !== undefined) {
+            stealthOutput.textContent = st.stealth || "(empty output)";
+          } else if (Array.isArray(st.runs) && st.runs.length > 0 && stealthOutput.textContent === "No run executed yet.") {
+            const latest = st.runs[0];
+            stealthOutput.textContent = "Latest run " + String(latest.tx_id || "") + " (" + String(latest.status || "") + ")";
+          }
+          if (st.receipt !== undefined) {
+            receiptOutput.textContent = st.receipt;
+          }
+
+          const pauses = st.pauses || [];
+          if (pauses.length > 0 && !activeRunId) {
+            renderPendingPause(pauses[0]);
+          }
+          renderTransactions(st.transactions || []);
+        } catch (_err) {
+          // Handled via auth banner if 401
+        }
+      }
+
+      function renderTransactions(txs) {
+        undoList.replaceChildren();
+        if (!txs.length) {
+          const empty = document.createElement("div");
+          empty.className = "subhead";
+          empty.textContent = "No file mutations recorded in workspace.";
+          undoList.appendChild(empty);
+          return;
+        }
+        for (const tx of txs) {
+          const row = document.createElement("div");
+          row.className = "tx-row";
+          const meta = document.createElement("div");
+          meta.className = "tx-meta";
+          const files = Array.isArray(tx.files) ? tx.files.map((f) => f.path).join(", ") : "";
+          meta.textContent = String(tx.tx_id || "") + " | node=" + String(tx.node || "?") + " | files=[" + files + "]";
+
+          const actions = document.createElement("div");
+          actions.className = "row";
+          if (tx.undone) {
+            const badge = document.createElement("span");
+            badge.className = "badge";
+            badge.textContent = "Undone";
+            actions.appendChild(badge);
+          } else {
+            const btn = document.createElement("button");
+            btn.className = "secondary";
+            btn.type = "button";
+            btn.textContent = "Undo";
+            btn.addEventListener("click", () => performUndo(tx.tx_id, false));
+            actions.appendChild(btn);
+          }
+          row.appendChild(meta);
+          row.appendChild(actions);
+          undoList.appendChild(row);
+        }
+      }
+
+      async function performUndo(txId, force) {
+        showBanner(undoStatusBanner, "");
+        try {
+          const resp = await apiFetch("/api/undo", {
+            method: "POST",
+            body: JSON.stringify({ tx_id: txId, force: Boolean(force) }),
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok || !data.ok) {
+            showBanner(undoStatusBanner, String(data.error || ("Undo failed HTTP " + resp.status)));
+            return;
+          }
+          await loadStatus();
+        } catch (err) {
+          showBanner(undoStatusBanner, String(err.message || err));
+        }
+      }
+
+      function setActiveRun(runId) {
+        activeRunId = runId || null;
+        if (activeRunId) {
+          activeRunBadge.textContent = "Active: " + activeRunId;
+          activeRunBadge.classList.remove("hidden");
+          cancelBtn.classList.remove("hidden");
+          runBtn.disabled = true;
+        } else {
+          activeRunBadge.textContent = "";
+          activeRunBadge.classList.add("hidden");
+          cancelBtn.classList.add("hidden");
+          runBtn.disabled = false;
+        }
+      }
+
+      function applyOutcomePreview(outcome) {
+        if (!outcome || typeof outcome !== "object") return;
+        const lines = [];
+        if (outcome.answer) lines.push(String(outcome.answer).trim());
+        if (outcome.boundary_statement) lines.push("Boundary: " + String(outcome.boundary_statement));
+        stealthOutput.textContent = lines.join("\n") || ("Run " + String(outcome.status || "finished"));
+      }
+
+      function parseSseChunkBuffer(buf, onFrame) {
+        const normalized = buf.replace(/\r\n/g, "\n");
+        const parts = normalized.split("\n\n");
+        const remainder = parts.pop() || "";
+        for (const block of parts) {
+          if (!block.trim()) continue;
+          let evId = "";
+          let evName = "message";
+          const dataLines = [];
+          for (const line of block.split("\n")) {
+            if (line.startsWith(":")) continue;
+            if (line.startsWith("id:")) {
+              evId = line.slice(3).trim();
+            } else if (line.startsWith("event:")) {
+              evName = line.slice(6).trim();
+            } else if (line.startsWith("data:")) {
+              dataLines.push(line.slice(5).trimStart());
+            }
+          }
+          if (dataLines.length > 0) {
+            onFrame({ id: evId, event: evName, data: dataLines.join("\n") });
+          }
+        }
+        return remainder;
+      }
+
+      async function streamRunEvents(runId) {
+        if (streamController) {
+          streamController.abort();
+        }
+        streamController = new AbortController();
+        lastEventId = 0;
+
+        let finished = false;
+        while (!finished && !streamController.signal.aborted) {
+          try {
+            const headers = new Headers({
+              Authorization: "Bearer " + getToken(),
+            });
+            if (lastEventId > 0) {
+              headers.set("Last-Event-ID", String(lastEventId));
+            }
+            const resp = await fetch(getBaseUrl() + "/api/stream/" + encodeURIComponent(runId), {
+              method: "GET",
+              headers,
+              signal: streamController.signal,
+              credentials: "omit",
+            });
+            if (resp.status === 401) {
+              handleUnauthorized();
+              return;
+            }
+            if (!resp.ok || !resp.body) {
+              throw new Error("Stream HTTP " + resp.status);
+            }
+            const reader = resp.body.getReader();
+            const decoder = new TextDecoder();
+            let buffer = "";
+            while (true) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              buffer += decoder.decode(value, { stream: true });
+              buffer = parseSseChunkBuffer(buffer, (frame) => {
+                const seq = parseInt(frame.id, 10);
+                if (!Number.isNaN(seq)) {
+                  lastEventId = Math.max(lastEventId, seq);
+                }
+                let payload = {};
+                try {
+                  payload = JSON.parse(frame.data);
+                } catch (_e) {
+                  return;
+                }
+                if (frame.event === "progress") {
+                  const node = String(payload.node || "Node");
+                  const kind = String(payload.event_type || "");
+                  const detail = String(payload.detail || "");
+                  const elapsed = Number(payload.elapsed_s || 0).toFixed(1);
+                  const remC = payload.budget_remaining_calls ?? "-";
+                  const remS = payload.budget_remaining_s !== undefined ? Number(payload.budget_remaining_s).toFixed(0) : "-";
+                  nodePill.textContent = "Node: " + node;
+                  stepPill.textContent = "Event: " + kind;
+                  budgetPill.textContent = "Rem: " + String(remC) + "c / " + String(remS) + "s";
+                  appendTimelineRow(kind, "[" + elapsed + "s] " + node + " [" + kind + "] " + detail);
+                } else if (frame.event === "pause") {
+                  finished = true;
+                  nodePill.textContent = "Paused (HITL)";
+                  appendTimelineRow("pause", "[pause] Waiting for human input.");
+                  renderPendingPause(payload.pause || null);
+                  setActiveRun(null);
+                  loadStatus("", runId);
+                } else if (frame.event === "abort") {
+                  finished = true;
+                  nodePill.textContent = "Aborted";
+                  appendTimelineRow("abort", "[abort] reason=" + String(payload.reason || "user_cancelled"));
+                  if (payload.outcome) applyOutcomePreview(payload.outcome);
+                  setActiveRun(null);
+                  loadStatus(payload.outcome ? String(payload.outcome.tx_id || "") : "", runId);
+                } else if (frame.event === "done") {
+                  finished = true;
+                  nodePill.textContent = "Done (" + String(payload.status || "completed") + ")";
+                  appendTimelineRow("done", "[done] status=" + String(payload.status || "completed"));
+                  renderPendingPause(null);
+                  if (payload.outcome) applyOutcomePreview(payload.outcome);
+                  setActiveRun(null);
+                  loadStatus(payload.outcome ? String(payload.outcome.tx_id || "") : "", runId);
+                } else if (frame.event === "shutdown") {
+                  finished = true;
+                  appendTimelineRow("abort", "[shutdown] Server shutting down.");
+                  setActiveRun(null);
+                }
+              });
+            }
+            if (!finished) {
+              // Wait briefly before reconnecting with Last-Event-ID
+              await new Promise((r) => setTimeout(r, 400));
+            }
+          } catch (err) {
+            if (streamController.signal.aborted) return;
+            appendTimelineRow("abort", "Stream interrupted: " + String(err.message || err));
+            await new Promise((r) => setTimeout(r, 800));
+          }
+        }
+      }
+
+      async function startRun() {
+        showBanner(runErrorBanner, "");
+        const task = taskInput.value.trim();
+        if (!task) {
+          showBanner(runErrorBanner, "Please enter a task prompt first.");
+          return;
+        }
+        const selected = document.querySelector('input[name="tierSelect"]:checked');
+        const tier = selected ? selected.value : "auto";
+        timelineList.replaceChildren();
+        renderPendingPause(null);
+        try {
+          const resp = await apiFetch("/api/run", {
+            method: "POST",
+            body: JSON.stringify({
+              task,
+              tier,
+              frontier: frontierCheckbox.checked,
+            }),
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok) {
+            showBanner(runErrorBanner, String(data.reason || data.error || ("HTTP " + resp.status)));
+            return;
+          }
+          setActiveRun(data.run_id);
+          await streamRunEvents(data.run_id);
+        } catch (err) {
+          showBanner(runErrorBanner, String(err.message || err));
+          setActiveRun(null);
+        }
+      }
+
+      async function cancelActiveRun() {
+        if (!activeRunId) return;
+        try {
+          await apiFetch("/api/cancel/" + encodeURIComponent(activeRunId), { method: "POST" });
+        } catch (err) {
+          showBanner(runErrorBanner, String(err.message || err));
+        }
+      }
+
+      async function resumeCurrentPause(payload) {
+        if (!currentPause || !currentPause.pause_id) return;
+        showBanner(runErrorBanner, "");
+        try {
+          const resp = await apiFetch("/api/resume/" + encodeURIComponent(currentPause.pause_id), {
+            method: "POST",
+            body: JSON.stringify(payload),
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok) {
+            showBanner(runErrorBanner, String(data.error || ("Resume failed HTTP " + resp.status)));
+            return;
+          }
+          renderPendingPause(null);
+          setActiveRun(data.run_id);
+          await streamRunEvents(data.run_id);
+        } catch (err) {
+          showBanner(runErrorBanner, String(err.message || err));
+        }
+      }
+
+      connectBtn.addEventListener("click", async () => {
+        const tok = tokenInput.value.trim();
+        if (tok) setToken(tok);
+        const srvUrl = serverUrlInput.value.trim();
+        if (srvUrl) sessionStorage.setItem(URL_KEY, srvUrl);
+        const h = await loadHealth();
+        if (h) {
+          await loadStatus();
+          if (h.active_run_id) {
+            await streamRunEvents(h.active_run_id);
+          }
+        }
+      });
+
+      clearTokenBtn.addEventListener("click", () => {
+        setToken("");
+        tokenInput.value = "";
+        connBadge.textContent = "Disconnected";
+        connBadge.className = "badge";
+        showBanner(authNotice, "Bearer token cleared from sessionStorage.");
+      });
+
+      refreshHealthBtn.addEventListener("click", async () => {
+        const h = await loadHealth();
+        if (h) await loadStatus();
+      });
+
+      refreshHistoryBtn.addEventListener("click", () => loadStatus());
+      runBtn.addEventListener("click", startRun);
+      cancelBtn.addEventListener("click", cancelActiveRun);
+      cbSubmitBtn.addEventListener("click", () => {
+        const answer = cbAnswerInput.value.trim();
+        if (!answer) {
+          showBanner(runErrorBanner, "Please provide a clarification answer before resuming.");
+          return;
+        }
+        resumeCurrentPause({ answer });
+      });
+      sgApproveBtn.addEventListener("click", () => resumeCurrentPause({ approve: true }));
+      sgDenyBtn.addEventListener("click", () => renderPendingPause(null));
+
+      // Initialize from sessionStorage on page load
+      const savedUrl = sessionStorage.getItem(URL_KEY);
+      if (savedUrl) {
+        serverUrlInput.value = savedUrl;
+      } else if (window.location && window.location.protocol.startsWith("http")) {
+        serverUrlInput.value = window.location.origin;
+      } else {
+        serverUrlInput.value = "http://127.0.0.1:8765";
+      }
+
+      const existingToken = getToken();
+      if (existingToken) {
+        tokenInput.value = existingToken;
+        loadHealth().then((h) => {
+          if (h) {
+            loadStatus();
+            if (h.active_run_id) {
+              streamRunEvents(h.active_run_id);
+            }
+          }
+        });
+      }
+    })();
+  </script>
+</body>
+</html>

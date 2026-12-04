@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "advanced-analysis"
+version = "0.1.0"
+description = "Environment-aware, domain-compiling multi-agent reasoning and execution framework for Windows, Linux, Android, Web, and Cloud."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+flagship = [
+    "httpx>=0.27.0",
+    "rich>=13.7.0",
+]
+web = [
+    "fastapi>=0.115.0",
+    "uvicorn>=0.30.0",
+]
+vectors = [
+    "numpy>=1.26.0",
+]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+advanced-analysis = "advanced_analysis.cli:main"
+aa = "advanced_analysis.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["advanced_analysis*"]
+
+[tool.setuptools.package-data]
+advanced_analysis = ["web/*.html"]
