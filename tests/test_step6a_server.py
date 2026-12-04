@@ -6,8 +6,10 @@ import asyncio
 import http.client
 import json
 import re
+import socket
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -16,8 +18,9 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from advanced_analysis import __version__
 from advanced_analysis.config import BackendConfig, EngineConfig
-from advanced_analysis.llm import MockModelAdapter, ModelResponse
-from advanced_analysis.reasoner import run_task
+from advanced_analysis.core import CancelToken, CancelledError
+from advanced_analysis.llm import MockModelAdapter, ModelResponse, OpenAICompatAdapter
+from advanced_analysis.reasoner import load_pause, run_task
 from advanced_analysis.reasoner.frame_auditor import PHI_JSON_SCHEMA
 from advanced_analysis.safety.audit import AuditStore
 from advanced_analysis.server import AdvancedAnalysisHTTPServer, ServerState
@@ -187,6 +190,41 @@ class TestStep6ACoreCleanups(unittest.TestCase):
             ))
             self.assertTrue(seen_coding_tools)
             self.assertIn("search_files", seen_coding_tools[0])
+
+    def test_fail_open_advisory_tool_scope_three_cases(self) -> None:
+        prompts_and_expected = [
+            ("Create a documentary editing strategy for a launch film", False),  # (a) pure advisory -> omit search_files
+            ("Fix the broken CSV parser and update output.py", True),             # (b) file-touching -> keep search_files
+            ("explain how to refactor cache.py", True),                           # (c) ambiguous w/ filename -> keep search_files
+            ("Compare tradeoffs in `render_engine_receipt` formatting", True),    # backtick code ref -> keep search_files
+            ("Explain modules inside scripts/serve_jan.sh", True),                # path ref -> keep search_files
+        ]
+        for prompt, expect_search in prompts_and_expected:
+            seen_tools: List[List[str]] = []
+
+            def _resp(msgs, kw, store=seen_tools):
+                if "Builder" in msgs[0].content:
+                    store.append([t["function"]["name"] for t in (kw.get("tools") or [])])
+                    return ModelResponse(content='{"final": "Done."}')
+                if kw.get("response_format"):
+                    return ModelResponse(content=json.dumps({"passed": True, "defects": [], "missing_sensor": ""}))
+                return ModelResponse(content='{"pattern": ""}')
+
+            with tempfile.TemporaryDirectory() as tmp:
+                out = asyncio.run(run_task(
+                    prompt,
+                    root=Path(tmp),
+                    adapter=MockModelAdapter(_resp),
+                    config=EngineConfig.for_profile("flagship"),
+                    tier_override=1,
+                ))
+                self.assertEqual(out["status"], "completed")
+                self.assertTrue(seen_tools, f"Builder did not run for prompt: {prompt}")
+                if expect_search:
+                    self.assertIn("search_files", seen_tools[0], f"Expected search_files kept for: {prompt}")
+                else:
+                    self.assertNotIn("search_files", seen_tools[0], f"Expected search_files omitted for: {prompt}")
+                    self.assertNotIn("glob", seen_tools[0])
 
     def test_tier_policy_locks_default_4b_from_tier2_autoswap(self) -> None:
         cfg_4b = EngineConfig.for_profile("flagship")
@@ -569,10 +607,17 @@ class TestStep6AServerAndUI(unittest.TestCase):
         self.assertNotIn("outerHTML", content)
         self.assertNotIn("insertAdjacentHTML", content)
         self.assertNotIn("document.write", content)
+        self.assertIsNone(re.search(r"""\sstyle\s*=\s*['"]""", content), "Inline style= attribute violates strict CSP")
+        self.assertIsNone(re.search(r"""\son[a-z]+\s*=\s*['"]""", content), "Inline event handler violates strict CSP")
         self.assertIn("sessionStorage", content)
         self.assertIn("Last-Event-ID", content)
         self.assertIn("Tier 1 (Local 4B — Validated)", content)
         self.assertIn("Tier 2 (--heavy 9B / Cloud — Experimental on Local 4GB)", content)
+        self.assertIn("Resume cancelled run", content)
+        self.assertIn('id="unverifiedBanner"', content)
+        self.assertIn('id="overrunBanner"', content)
+        self.assertIn('id="tier2CostBanner"', content)
+        self.assertIn('id="progressCancelBtn"', content)
 
         res = asyncio.run(diagnostics(repo_root, "advanced_analysis/web/index.html"))
         self.assertTrue(res.ok, f"index.html failed JS inline diagnostics: {res.data}")
@@ -612,5 +657,218 @@ class TestStep6AServerAndUI(unittest.TestCase):
                 self.assertIn("shutdown", ev_names)
             finally:
                 release.set()
+                srv.shutdown()
+                srv.server_close()
+
+    def test_inflight_socket_cancellation_and_mid_builder_resumable_checkpoint(self) -> None:
+        # Part A: Prove CancelToken aborts a blocked HTTP socket inside OpenAICompatAdapter immediately
+        got_conn = threading.Event()
+        release_sock = threading.Event()
+        srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv_sock.bind(("127.0.0.1", 0))
+        srv_sock.listen(1)
+        hang_port = srv_sock.getsockname()[1]
+
+        def _accept_and_hang() -> None:
+            try:
+                conn, _ = srv_sock.accept()
+                got_conn.set()
+                release_sock.wait(timeout=5.0)
+                conn.close()
+            except OSError:
+                pass
+
+        accept_th = threading.Thread(target=_accept_and_hang, daemon=True)
+        accept_th.start()
+        try:
+            tok = CancelToken()
+            adapter = OpenAICompatAdapter(BackendConfig(base_url=f"http://127.0.0.1:{hang_port}/v1", timeout_seconds=30))
+            t_cancel = threading.Timer(0.12, lambda: tok.cancel("user_cancelled"))
+            t_cancel.start()
+            t0 = time.monotonic()
+
+            async def _blocked_call() -> None:
+                from advanced_analysis.core import set_active_cancel_token
+                from advanced_analysis.llm import ChatMessage
+
+                cv = set_active_cancel_token(tok)
+                try:
+                    await adapter.acomplete([ChatMessage(role="user", content="hi")], timeout_s=30.0)
+                finally:
+                    set_active_cancel_token(None)
+                    _ = cv
+
+            with self.assertRaises(CancelledError):
+                asyncio.run(_blocked_call())
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 1.5)
+        finally:
+            release_sock.set()
+            srv_sock.close()
+            accept_th.join(timeout=1.0)
+
+        # Part B: Cancel mid-Builder after Step 1 tool edit, verify resumable PauseRequest + POST /api/resume
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "calc.py"
+            target.write_text("def add(a, b): return a - b\n", encoding="utf-8")
+
+            in_step2 = threading.Event()
+            release_step2 = threading.Event()
+            resumed_phase = {"resumed": False}
+            b_step = {"n": 0}
+
+            def mid_builder_resp(msgs, kw):
+                sys_txt = msgs[0].content
+                if "Builder" in sys_txt:
+                    b_step["n"] += 1
+                    if b_step["n"] == 1:
+                        return ModelResponse(content=json.dumps({
+                            "tool": "write_file",
+                            "args": {"path": "calc.py", "content": "def add(a, b): return a + b\n"},
+                        }))
+                    if not resumed_phase["resumed"]:
+                        in_step2.set()
+                        release_step2.wait(timeout=5.0)
+                        return ModelResponse(content='{"final": "Should be aborted."}')
+                    return ModelResponse(content='{"final": "Resumed and completed edit on calc.py."}')
+                if kw.get("response_format"):
+                    return ModelResponse(content=json.dumps({"passed": True, "defects": [], "missing_sensor": ""}))
+                return ModelResponse(content="ok")
+
+            srv, _, port = _start_test_server(root, mid_builder_resp)
+            try:
+                tok_hdr = {"Authorization": f"Bearer {srv.state.token}"}
+                st_r, _, raw_r = _http_call(
+                    port, "POST", "/api/run", headers=tok_hdr, body={"task": "Fix calc.py", "tier": 1},
+                )
+                self.assertEqual(st_r, 202)
+                run_id = json.loads(raw_r.decode("utf-8"))["run_id"]
+                self.assertTrue(in_step2.wait(timeout=4.0))
+
+                st_c, _, _ = _http_call(port, "POST", f"/api/cancel/{run_id}", headers=tok_hdr)
+                self.assertEqual(st_c, 200)
+                release_step2.set()
+
+                st_s, _, raw_s = _http_call(port, "GET", f"/api/stream/{run_id}", headers=tok_hdr)
+                self.assertEqual(st_s, 200)
+                frames = _parse_sse_text(raw_s.decode("utf-8"))
+                abort_frame = frames[-1]
+                self.assertEqual(abort_frame["event"], "abort")
+                self.assertEqual(abort_frame["data"]["reason"], "user_cancelled")
+                self.assertEqual(abort_frame["data"]["run_status"], "aborted")
+                self.assertEqual(abort_frame["data"]["verification_status"], "unverified")
+                self.assertTrue(abort_frame["data"]["resumable"])
+                ckpt_id = abort_frame["data"]["checkpoint_id"]
+                self.assertTrue(ckpt_id)
+
+                pause = load_pause(root, ckpt_id)
+                self.assertEqual(pause.kind, "cancelled")
+                self.assertEqual(pause.resume_node, "Builder")
+                bldr_saved = pause.state_dict["namespaces"]["builder"]
+                self.assertEqual(len(bldr_saved["builder_tool_history"]), 1)
+                self.assertEqual(bldr_saved["builder_tool_history"][0]["tool"], "write_file")
+                self.assertIn("calc.py", pause.file_hashes)
+
+                resumed_phase["resumed"] = True
+                st_res, _, raw_res = _http_call(
+                    port, "POST", f"/api/resume/{ckpt_id}", headers=tok_hdr, body={},
+                )
+                self.assertEqual(st_res, 202)
+                run2_id = json.loads(raw_res.decode("utf-8"))["run_id"]
+                _, _, raw_s2 = _http_call(port, "GET", f"/api/stream/{run2_id}", headers=tok_hdr)
+                f2 = _parse_sse_text(raw_s2.decode("utf-8"))
+                self.assertEqual(f2[-1]["event"], "done")
+                self.assertEqual(f2[-1]["data"]["run_status"], "completed")
+                self.assertEqual(f2[-1]["data"]["verification_status"], "checks_passed")
+                self.assertIn("Resumed and completed", f2[-1]["data"]["outcome"]["answer"])
+            finally:
+                release_step2.set()
+                srv.state.initiate_shutdown(1.0)
+                srv.shutdown()
+                srv.server_close()
+
+    def test_orthogonal_final_sse_fields_and_soft_overrun(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Case 1: Enter last node (Refiner) BEFORE max_wall_s=5.0, finish at 7.5s with defect ->
+            # run_status="completed", verification_status="unverified", budget_soft_overrun_s > 2.0, defects=[...]
+            now = [0.0]
+
+            def last_node_overrun_resp(msgs, kw):
+                sys_txt = msgs[0].content
+                user_txt = msgs[1].content if len(msgs) > 1 else ""
+                if "Builder" in sys_txt:
+                    now[0] = 2.0
+                    return ModelResponse(content='{"final": "Draft without checks."}')
+                if "blind auditor" in sys_txt.lower():
+                    now[0] = 4.0
+                    return ModelResponse(content="Found defect.")
+                if kw.get("response_format") and "passed" in user_txt:
+                    return ModelResponse(content=json.dumps({
+                        "passed": False,
+                        "defects": ["Missing edge-case test"],
+                        "missing_sensor": "",
+                    }))
+                if "Refiner" in sys_txt:
+                    now[0] = 7.5
+                    return ModelResponse(content='{"final": "Partial refinement."}')
+                return ModelResponse(content='{"pattern": ""}')
+
+            cfg = EngineConfig.for_profile("flagship")
+            cfg.tier_budgets[1]["max_wall_s"] = 5.0
+            cfg.tier_budgets[1]["max_llm_calls"] = 10
+            out = asyncio.run(run_task(
+                "Explain tradeoffs on general design",
+                root=root,
+                adapter=MockModelAdapter(last_node_overrun_resp),
+                config=cfg,
+                tier_override=1,
+                time_fn=lambda: now[0],
+            ))
+            self.assertEqual(out["run_status"], "completed")
+            self.assertEqual(out["verification_status"], "unverified")
+            self.assertGreater(out["budget_soft_overrun_s"], 2.0)
+            self.assertIn("Missing edge-case test", out["defects"])
+
+            # Case 2: Builder overruns max_wall_s=1.0 -> BlindInspector boundary aborts cleanly (run_status="aborted", skipped_nodes non-empty)
+            now2 = [0.0]
+            cfg2 = EngineConfig.for_profile("flagship")
+            cfg2.tier_budgets[1]["max_wall_s"] = 1.0
+            out2 = asyncio.run(run_task(
+                "Explain tradeoffs on general design",
+                root=root,
+                adapter=MockModelAdapter(lambda m, k: (now2.__setitem__(0, 3.0), ModelResponse(content='{"final": "Draft"}'))[1]),
+                config=cfg2,
+                tier_override=1,
+                time_fn=lambda: now2[0],
+            ))
+            self.assertEqual(out2["run_status"], "aborted")
+            self.assertEqual(out2["verification_status"], "unverified")
+            self.assertGreater(out2["budget_soft_overrun_s"], 1.5)
+            self.assertIn("BlindInspector", out2["skipped_nodes"])
+
+            # Verify HTTP SSE `done` payload forwards all orthogonal fields
+            cfg_sse = EngineConfig.for_profile("flagship")
+            srv, _, port = _start_test_server(
+                root,
+                lambda m, k: ModelResponse(content="42" if "Answer concisely" in m[0].content else "ok"),
+                config=cfg_sse,
+            )
+            try:
+                tok_hdr = {"Authorization": f"Bearer {srv.state.token}"}
+                st_r, _, raw_r = _http_call(port, "POST", "/api/run", headers=tok_hdr, body={"task": "2+2?", "tier": 0})
+                self.assertEqual(st_r, 202)
+                rid = json.loads(raw_r.decode("utf-8"))["run_id"]
+                _, _, raw_s = _http_call(port, "GET", f"/api/stream/{rid}", headers=tok_hdr)
+                done_f = _parse_sse_text(raw_s.decode("utf-8"))[-1]
+                self.assertEqual(done_f["event"], "done")
+                self.assertEqual(done_f["data"]["run_status"], "completed")
+                self.assertEqual(done_f["data"]["verification_status"], "unverified")
+                self.assertIn("budget_soft_overrun_s", done_f["data"])
+                self.assertIn("defects", done_f["data"])
+                self.assertIn("skipped_nodes", done_f["data"])
+            finally:
+                srv.state.initiate_shutdown(1.0)
                 srv.shutdown()
                 srv.server_close()

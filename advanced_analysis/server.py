@@ -255,7 +255,18 @@ class ServerState:
                 session.error = f"{type(exc).__name__}: {exc}"
                 session.close_stream(
                     "abort",
-                    {"event": "abort", "reason": session.error, "status": "error"},
+                    {
+                        "event": "abort",
+                        "reason": session.error,
+                        "status": "error",
+                        "run_status": "failed",
+                        "verification_status": "unverified",
+                        "budget_soft_overrun_s": 0.0,
+                        "skipped_nodes": [],
+                        "defects": [session.error],
+                        "resumable": False,
+                        "checkpoint_id": None,
+                    },
                 )
 
         th = threading.Thread(target=_worker, name=f"aa-worker-{run_id}", daemon=True)
@@ -304,7 +315,18 @@ class ServerState:
                 session.error = f"{type(exc).__name__}: {exc}"
                 session.close_stream(
                     "abort",
-                    {"event": "abort", "reason": session.error, "status": "error"},
+                    {
+                        "event": "abort",
+                        "reason": session.error,
+                        "status": "error",
+                        "run_status": "failed",
+                        "verification_status": "unverified",
+                        "budget_soft_overrun_s": 0.0,
+                        "skipped_nodes": [],
+                        "defects": [session.error],
+                        "resumable": False,
+                        "checkpoint_id": None,
+                    },
                 )
 
         th = threading.Thread(target=_worker, name=f"aa-resume-{run_id}", daemon=True)
@@ -316,6 +338,13 @@ class ServerState:
         status = str(outcome.get("status", "completed"))
         session.outcome = outcome
         session.status = status
+        ortho = {
+            "run_status": outcome.get("run_status", "completed"),
+            "verification_status": outcome.get("verification_status", "unverified"),
+            "budget_soft_overrun_s": outcome.get("budget_soft_overrun_s", 0.0),
+            "skipped_nodes": list(outcome.get("skipped_nodes") or []),
+            "defects": list(outcome.get("defects") or []),
+        }
         if status == "paused":
             pause = outcome.get("pause") or {}
             session.pause_id = str(pause.get("pause_id", ""))
@@ -324,6 +353,7 @@ class ServerState:
                 {
                     "event": "pause",
                     "status": "paused",
+                    **ortho,
                     "pause": pause,
                     "outcome": outcome,
                 },
@@ -332,12 +362,18 @@ class ServerState:
         if status == "interrupted" or session.cancel_token.is_cancelled:
             reason = str(outcome.get("cancel_reason") or session.cancel_token.reason or "user_cancelled")
             session.status = "interrupted"
+            ckpt_id = outcome.get("checkpoint_id")
+            if ckpt_id:
+                session.pause_id = str(ckpt_id)
             session.close_stream(
                 "abort",
                 {
                     "event": "abort",
                     "reason": reason,
                     "status": "interrupted",
+                    **ortho,
+                    "resumable": bool(outcome.get("resumable", bool(ckpt_id))),
+                    "checkpoint_id": ckpt_id,
                     "outcome": outcome,
                 },
             )
@@ -347,6 +383,7 @@ class ServerState:
             {
                 "event": "done",
                 "status": status,
+                **ortho,
                 "outcome": outcome,
             },
         )

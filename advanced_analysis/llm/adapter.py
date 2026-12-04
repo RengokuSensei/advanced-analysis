@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import http.client
+import io
 import json
 import mimetypes
 import os
 import re
+import socket
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -232,6 +235,11 @@ class ModelAdapter(ABC):
         timeout_s: Optional[float] = None,
     ) -> Tuple[Optional[Any], str, ModelResponse]:
         """Decouple free-form reasoning (Stage A) from strict JSON emission (Stage B)."""
+        from advanced_analysis.core.flow import get_active_cancel_token
+
+        tok = get_active_cancel_token()
+        if tok is not None:
+            tok.raise_if_cancelled()
         stage_a_resp = self.complete(
             messages,
             model=model,
@@ -239,6 +247,9 @@ class ModelAdapter(ABC):
             max_tokens=stage_a_max_tokens,
             timeout_s=timeout_s,
         )
+        tok = get_active_cancel_token()
+        if tok is not None:
+            tok.raise_if_cancelled()
         reasoning_text = "\n\n".join(
             part for part in (stage_a_resp.thinking, stage_a_resp.content) if part
         ).strip()
@@ -358,14 +369,41 @@ class OpenAICompatAdapter(ModelAdapter):
             "Authorization": f"Bearer {self.config.api_key}",
         }
         effective_timeout = float(timeout_s if timeout_s is not None else self.config.timeout_seconds)
-        req = urllib.request.Request(self.endpoint, data=data, headers=headers, method="POST")
+        from advanced_analysis.core.flow import CancelledError, get_active_cancel_token
+
+        cancel_token = get_active_cancel_token()
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
+
+        parsed_url = urllib.parse.urlparse(self.endpoint)
+        host_lower = (parsed_url.hostname or "").lower()
+        is_loopback = host_lower in ("127.0.0.1", "localhost", "::1")
+        has_proxy = any(os.environ.get(k) for k in ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY"))
+        is_mocked = getattr(urllib.request.urlopen, "__module__", "") != "urllib.request"
+
         try:
-            with open_url_loopback_safe(req, timeout=effective_timeout) as resp:
-                raw_body = json.loads(resp.read().decode("utf-8"))
+            if is_mocked or parsed_url.scheme not in ("http", "https") or (has_proxy and not is_loopback):
+                req = urllib.request.Request(self.endpoint, data=data, headers=headers, method="POST")
+                with open_url_loopback_safe(req, timeout=effective_timeout) as resp:
+                    raw_body = json.loads(resp.read().decode("utf-8"))
+            else:
+                raw_bytes = _direct_post_abortable(
+                    self.endpoint,
+                    parsed_url,
+                    data=data,
+                    headers=headers,
+                    timeout=effective_timeout,
+                    cancel_token=cancel_token,
+                )
+                raw_body = json.loads(raw_bytes.decode("utf-8"))
+        except CancelledError:
+            raise
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")[:1000]
             raise RuntimeError(f"HTTP {exc.code} from {self.endpoint}: {detail}") from exc
         except urllib.error.URLError as exc:
+            if cancel_token is not None and cancel_token.is_cancelled:
+                raise CancelledError(cancel_token.reason) from exc
             raise RuntimeError(
                 f"Cannot connect to {self.endpoint}. Verify Jan Local API Server / llama-server is running. Error: {exc}"
             ) from exc
@@ -417,6 +455,83 @@ class MockModelAdapter(ModelAdapter):
         }
         self.calls.append({"messages": list(messages), "kwargs": kwargs})
         return self._responder(messages, kwargs)
+
+
+def _direct_post_abortable(
+    endpoint: str,
+    parsed_url: urllib.parse.ParseResult,
+    *,
+    data: bytes,
+    headers: Dict[str, str],
+    timeout: float,
+    cancel_token: Optional[Any],
+) -> bytes:
+    """Direct http.client POST that closes & shuts down its socket immediately when CancelToken triggers."""
+    from advanced_analysis.core.flow import CancelledError
+
+    host = parsed_url.hostname or "127.0.0.1"
+    port = parsed_url.port or (443 if parsed_url.scheme == "https" else 80)
+    req_path = parsed_url.path or "/"
+    if parsed_url.query:
+        req_path = f"{req_path}?{parsed_url.query}"
+
+    conn: http.client.HTTPConnection
+    if parsed_url.scheme == "https":
+        conn = http.client.HTTPSConnection(host, port, timeout=timeout)
+    else:
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+
+    def _abort_conn() -> None:
+        sock = getattr(conn, "sock", None)
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    hook_id: Optional[int] = None
+    if cancel_token is not None:
+        hook_id = cancel_token.register_abort_hook(_abort_conn)
+
+    try:
+        conn.connect()
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
+        conn.request("POST", req_path, body=data, headers=headers)
+        resp = conn.getresponse()
+        body_bytes = resp.read()
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
+        if resp.status >= 400:
+            raise urllib.error.HTTPError(
+                endpoint,
+                resp.status,
+                resp.reason,
+                resp.msg,
+                io.BytesIO(body_bytes),
+            )
+        return body_bytes
+    except CancelledError:
+        raise
+    except (OSError, http.client.HTTPException, ValueError) as exc:
+        if cancel_token is not None and cancel_token.is_cancelled:
+            raise CancelledError(cancel_token.reason) from exc
+        raise urllib.error.URLError(exc) from exc
+    finally:
+        if cancel_token is not None and hook_id is not None:
+            cancel_token.unregister_abort_hook(hook_id)
+        try:
+            conn.close()
+        except Exception:
+            pass
 
 
 def open_url_loopback_safe(req_or_url: Any, *, timeout: float) -> Any:

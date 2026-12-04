@@ -7,7 +7,15 @@ from advanced_analysis.core.events import (
     emit_progress_event,
     make_event,
 )
-from advanced_analysis.core.flow import CancelToken, CancelledError, Flow, RuntimeContext, run_parallel_branches
+from advanced_analysis.core.flow import (
+    CancelToken,
+    CancelledError,
+    Flow,
+    RuntimeContext,
+    get_active_cancel_token,
+    run_parallel_branches,
+    set_active_cancel_token,
+)
 from advanced_analysis.core.messages import AgentParticipant, Msg, MsgHub, build_fresh_inspector_messages
 from advanced_analysis.core.node import InspectorNode, Node, ScopedCommit
 from advanced_analysis.core.store import REQUIRED_TRACE_KEYS, ContextView, SharedStore, hash_payload

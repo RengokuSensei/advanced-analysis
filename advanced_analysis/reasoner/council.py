@@ -67,11 +67,16 @@ ACTION_KEYWORDS_RE = re.compile(
     re.IGNORECASE,
 )
 FILE_HINT_RE = re.compile(r"(?<![0-9.])([A-Za-z0-9_./-]*[A-Za-z][A-Za-z0-9_/-]*\.[A-Za-z][A-Za-z0-9]{0,7})\b")
+BACKTICK_CODE_RE = re.compile(r"`[^`]+`")
+PATH_HINT_RE = re.compile(
+    r"(?:^|[\s('\"])(?:\.\.?/|~/|[A-Za-z]:\\|/)[A-Za-z0-9_./\\-]+"
+    r"|\b[A-Za-z0-9_.-]{2,}/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\b"
+)
 MEDIA_EXTS = frozenset({".mp4", ".mkv", ".mov", ".avi", ".webm", ".wav", ".mp3", ".m4a", ".flac", ".png", ".jpg", ".jpeg"})
 ADVISORY_KEYWORDS_RE = re.compile(
     r"\b(?:plan|pacing|outline|storyboard|advise|advice|recommend|recommendation|"
     r"strategy|architecture|tradeoff|compare|contrast|brainstorm|rubric|editorial|narrative|"
-    r"concept|creative|pitch|memo|proposal)\b",
+    r"concept|creative|pitch|memo|proposal|explain)\b",
     re.IGNORECASE,
 )
 MUTATION_OR_CODE_RE = re.compile(
@@ -84,10 +89,10 @@ MUTATION_OR_CODE_RE = re.compile(
 
 
 def is_advisory_no_mutation_task(task_text: str, scout: Mapping[str, Any]) -> bool:
-    """True when Scout found no referenced files/media and task expects pure advice/planning (no repo mutation)."""
+    """Fail-open check: keep search tools if ANY file/path/backtick/mutation hint exists."""
     if scout.get("probed_files") or scout.get("probed_media") or scout.get("search_hits"):
         return False
-    if FILE_HINT_RE.search(task_text):
+    if FILE_HINT_RE.search(task_text) or PATH_HINT_RE.search(task_text) or BACKTICK_CODE_RE.search(task_text):
         return False
     if MUTATION_OR_CODE_RE.search(task_text):
         return False
@@ -387,6 +392,11 @@ async def _run_tool_loop(
             "full": full_str,
             "compact": compact_tool_summary(pt_name, res),
         })
+        runtime.partial_node_state[role_name] = {
+            "records": list(records),
+            "touched_files": list(session.touched_files),
+            "edited_baselines": dict(session.edited_baselines),
+        }
         if tripped:
             breaker_tripped = True
             final_answer = f"Stopped by duplicate-call breaker on {pt_name}."
@@ -547,6 +557,11 @@ async def _run_tool_loop(
             "full": full_str,
             "compact": compact_tool_summary(t_name, res),
         })
+        runtime.partial_node_state[role_name] = {
+            "records": list(records),
+            "touched_files": list(session.touched_files),
+            "edited_baselines": dict(session.edited_baselines),
+        }
 
         if tripped:
             breaker_tripped = True
@@ -1045,12 +1060,54 @@ def _write_trace_file(root: Path, tx_id: str, payload: Dict[str, Any]) -> Path:
     return path
 
 
+def _save_checkpoint_pause(
+    store: SharedStore,
+    session: ToolSession,
+    *,
+    kind: str,
+    prompt_to_user: str,
+    approval_token_id: str,
+    approval_details: Dict[str, Any],
+    resume_node: str,
+    wall_clock_fn: Callable[[], float] = time.time,
+) -> PauseRequest:
+    state = store.state_dict()
+    ns = state.get("namespaces", {})
+    scout_probed = list(ns.get("scout", {}).get("probed_files", {}).keys())
+    bldr = ns.get("builder", {})
+    tracked_abs = session.tracker.paths()
+    tracked_rel: List[str] = []
+    for ap in tracked_abs:
+        try:
+            tracked_rel.append(str(Path(ap).resolve().relative_to(session.root)))
+        except ValueError:
+            pass
+    tracked_paths = list(dict.fromkeys(
+        scout_probed + tracked_rel + session.touched_files + list(bldr.get("touched_files", ()))
+    ))
+    pause = PauseRequest(
+        pause_id=new_pause_id(),
+        kind=kind,
+        prompt_to_user=prompt_to_user,
+        approval_token_id=approval_token_id,
+        approval_details=dict(approval_details),
+        resume_node=resume_node,
+        file_hashes=compute_file_hashes(session.root, tracked_paths),
+        state_dict=state,
+        created_at=float(wall_clock_fn()),
+    )
+    save_pause(session.root, pause)
+    return pause
+
+
 async def _run_budgeted_flow(
     flow: Flow,
     store: SharedStore,
     config: EngineConfig,
+    session: ToolSession,
     *,
     time_fn: Callable[[], float] = time.monotonic,
+    wall_clock_fn: Callable[[], float] = time.time,
 ) -> Tuple[str, str, Optional[Dict[str, Any]], BudgetTracker]:
     """Execute Flow step-by-step, checking BudgetTracker strictly at node boundaries."""
     budget_ns = dict(store.state_dict().get("namespaces", {}).get("budget", {}))
@@ -1121,6 +1178,20 @@ async def _run_budgeted_flow(
                 tokens_out=f_out,
                 thinking_tokens=f_think,
             )
+            partial = flow.runtime.partial_node_state.get(current.name)
+            if partial and current.name == "Builder":
+                await store.commit(
+                    "builder",
+                    {
+                        "builder_tool_history": list(partial.get("records", ())),
+                        "touched_files": list(partial.get("touched_files", session.touched_files)),
+                        "edited_baselines": dict(partial.get("edited_baselines", session.edited_baselines)),
+                        "interrupted": True,
+                    },
+                )
+            elif partial and current.name == "Refiner":
+                await store.commit("refiner", {"builder_tool_history": list(partial.get("records", ())), "interrupted": True})
+
             cancel_reason = str(exc) or "user_cancelled"
             elapsed_at_kill = tracker.processing_s()
             await flow.runtime.emit(
@@ -1134,6 +1205,7 @@ async def _run_budgeted_flow(
                 **tracker.state_dict(),
                 "budget_exceeded": False,
                 "interrupted": True,
+                "resumable": True,
                 "cancel_reason": cancel_reason,
                 "interrupted_node": current.name,
                 "elapsed_at_kill": elapsed_at_kill,
@@ -1142,6 +1214,18 @@ async def _run_budgeted_flow(
                 "skipped_nodes": _remaining_pipeline_nodes(current.name, tracker.tier),
             }
             await store.commit("budget", {**cancel_disclosure, "status": "interrupted"})
+            cancel_pause = _save_checkpoint_pause(
+                store,
+                session,
+                kind="cancelled",
+                prompt_to_user=f"Run cancelled during {current.name} ({cancel_reason}). Resume from checkpoint?",
+                approval_token_id="",
+                approval_details={"cancel_reason": cancel_reason, "resumable": True, "interrupted_node": current.name},
+                resume_node=current.name,
+                wall_clock_fn=wall_clock_fn,
+            )
+            cancel_disclosure["checkpoint_id"] = cancel_pause.pause_id
+            cancel_disclosure["pause"] = cancel_pause.to_dict()
             return last_action, f"cancelled:{cancel_reason}", cancel_disclosure, tracker
         except TimeoutError:
             flushed = dict(flow.runtime.in_flight_usage.get(current.name, {}))
@@ -1234,32 +1318,23 @@ def _extract_final_outcome(
     )
     if active_pause:
         pinfo = dict(active_pause)
-        pid = new_pause_id()
-        scout_probed = list(ns.get("scout", {}).get("probed_files", {}).keys())
-        tracked_abs = session.tracker.paths()
-        tracked_rel: List[str] = []
-        for ap in tracked_abs:
-            try:
-                tracked_rel.append(str(Path(ap).resolve().relative_to(session.root)))
-            except ValueError:
-                pass
-        tracked_paths = list(dict.fromkeys(
-            scout_probed + tracked_rel + session.touched_files + list(bldr.get("touched_files", ()))
-        ))
-        pause = PauseRequest(
-            pause_id=pid,
+        pause = _save_checkpoint_pause(
+            store,
+            session,
             kind=str(pinfo["kind"]),
             prompt_to_user=str(pinfo["prompt_to_user"]),
             approval_token_id=str(pinfo.get("approval_token_id", "")),
             approval_details=dict(pinfo.get("approval_details", {})),
             resume_node=str(pinfo.get("resume_node", "Builder")),
-            file_hashes=compute_file_hashes(session.root, tracked_paths),
-            state_dict=state,
-            created_at=float(wall_clock_fn()),
+            wall_clock_fn=wall_clock_fn,
         )
-        save_pause(session.root, pause)
         return {
             "status": "paused",
+            "run_status": "completed",
+            "verification_status": "unverified",
+            "budget_soft_overrun_s": 0.0,
+            "skipped_nodes": [],
+            "defects": [],
             "pause": pause.to_dict(),
             "reason": reason,
             "budget": tracker.state_dict() if tracker else ns.get("budget", {}),
@@ -1308,6 +1383,40 @@ def _extract_final_outcome(
     else:
         final_status = "completed"
 
+    if final_status in ("interrupted", "budget_exceeded"):
+        run_status = "aborted"
+    elif final_status == "timeout":
+        run_status = "failed"
+    else:
+        run_status = "completed"
+
+    defects_list = list(dict.fromkeys(
+        [str(d) for d in (insp.get("defects") or [])]
+        + [str(u) for u in (ref.get("unresolved_defects") or [])]
+    ))
+    proc_s = float(budget_out.get("processing_s", 0.0))
+    max_wall_s = float(budget_out.get("max_wall_s", 0.0))
+    budget_soft_overrun_s = round(max(0.0, proc_s - max_wall_s), 3) if max_wall_s > 0 else 0.0
+    skipped_nodes = list(budget_out.get("skipped_nodes") or [])
+
+    if final_status in ("interrupted", "timeout", "budget_exceeded"):
+        verification_status = "unverified"
+    elif int(gate.get("tier", 1)) == 0:
+        verification_status = "unverified"
+    elif (
+        insp
+        and insp.get("passed") is True
+        and not defects_list
+        and not ref.get("regression_reverted")
+        and not ref.get("class1_failed")
+    ):
+        if behav_ok is True or (bool(per_file) and new_errs == 0):
+            verification_status = "checks_passed"
+        else:
+            verification_status = "reviewed_only"
+    else:
+        verification_status = "unverified"
+
     node_recs = budget_out.get("node_records") or []
     builder_calls = sum(int(r.get("llm_calls", 0)) for r in node_recs if r.get("node") == "Builder")
     if builder_calls == 0:
@@ -1325,6 +1434,11 @@ def _extract_final_outcome(
         "timestamp": float(wall_clock_fn()),
         "task_text": str(task_ns.get("task_text", "")),
         "status": final_status,
+        "run_status": run_status,
+        "verification_status": verification_status,
+        "budget_soft_overrun_s": budget_soft_overrun_s,
+        "skipped_nodes": skipped_nodes,
+        "defects": defects_list,
         "tier": gate.get("tier", 1),
         "last_action": last_action,
         "reason": reason,
@@ -1346,6 +1460,11 @@ def _extract_final_outcome(
         outcome["elapsed_at_kill"] = budget_out.get("elapsed_at_kill", tracker.processing_s() if tracker else 0.0)
     if final_status == "interrupted":
         outcome["cancel_reason"] = budget_out.get("cancel_reason", reason.split(":", 1)[-1])
+        outcome["resumable"] = bool(budget_out.get("resumable", False))
+        if budget_out.get("checkpoint_id"):
+            outcome["checkpoint_id"] = budget_out["checkpoint_id"]
+        if budget_out.get("pause"):
+            outcome["pause"] = budget_out["pause"]
     trace_path = _write_trace_file(session.root, tx_id, outcome)
     outcome["trace_path"] = str(trace_path)
     return outcome
@@ -1375,7 +1494,9 @@ async def run_task(
     flow, _ = build_step4a_flow(
         adapter, session, cfg, start_at="Gate", on_event=on_event, cancel_token=cancel_token,
     )
-    last_action, reason, disclosure, tracker = await _run_budgeted_flow(flow, store, cfg, time_fn=time_fn)
+    last_action, reason, disclosure, tracker = await _run_budgeted_flow(
+        flow, store, cfg, session, time_fn=time_fn, wall_clock_fn=wall_clock_fn,
+    )
     return _extract_final_outcome(
         store,
         last_action,
@@ -1436,7 +1557,9 @@ async def resume_task(
         "resume",
         detail=f"pause_id={pause.pause_id} kind={pause.kind}",
     )
-    last_action, reason, disclosure, tracker = await _run_budgeted_flow(flow, store, cfg, time_fn=time_fn)
+    last_action, reason, disclosure, tracker = await _run_budgeted_flow(
+        flow, store, cfg, session, time_fn=time_fn, wall_clock_fn=wall_clock_fn,
+    )
     mark_pause_resolved(root, pause.pause_id)
     return _extract_final_outcome(
         store,

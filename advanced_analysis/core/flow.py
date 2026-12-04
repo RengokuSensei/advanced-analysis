@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -21,18 +22,52 @@ class CancelledError(RuntimeError):
     retry_safe = False
 
 
+_ACTIVE_CANCEL_TOKEN: contextvars.ContextVar[Optional["CancelToken"]] = contextvars.ContextVar(
+    "aa_active_cancel_token", default=None
+)
+
+
+def get_active_cancel_token() -> Optional["CancelToken"]:
+    return _ACTIVE_CANCEL_TOKEN.get()
+
+
+def set_active_cancel_token(token: Optional["CancelToken"]) -> contextvars.Token[Optional["CancelToken"]]:
+    return _ACTIVE_CANCEL_TOKEN.set(token)
+
+
 class CancelToken:
-    """Thread-safe cooperative cancellation token checked at node and step boundaries."""
+    """Thread-safe cooperative + in-flight socket cancellation token."""
 
     def __init__(self) -> None:
         self._event = threading.Event()
         self._lock = threading.Lock()
         self._reason: str = "user_cancelled"
+        self._abort_hooks: Dict[int, Callable[[], None]] = {}
+        self._next_hook_id: int = 1
+
+    def register_abort_hook(self, callback: Callable[[], None]) -> int:
+        with self._lock:
+            if self._event.is_set():
+                raise CancelledError(self._reason)
+            hid = self._next_hook_id
+            self._next_hook_id += 1
+            self._abort_hooks[hid] = callback
+            return hid
+
+    def unregister_abort_hook(self, hook_id: int) -> None:
+        with self._lock:
+            self._abort_hooks.pop(hook_id, None)
 
     def cancel(self, reason: str = "user_cancelled") -> None:
         with self._lock:
             self._reason = (reason or "user_cancelled").strip() or "user_cancelled"
             self._event.set()
+            hooks = list(self._abort_hooks.values())
+        for cb in hooks:
+            try:
+                cb()
+            except Exception:
+                pass
 
     @property
     def is_cancelled(self) -> bool:
@@ -66,6 +101,7 @@ class RuntimeContext:
         self.cancel_token = cancel_token
         self._semaphores: Dict[int, asyncio.Semaphore] = {}
         self.in_flight_usage: Dict[str, Dict[str, int]] = {}
+        self.partial_node_state: Dict[str, Dict[str, Any]] = {}
 
     def check_cancelled(self) -> None:
         if self.cancel_token is not None:
@@ -101,7 +137,12 @@ class RuntimeContext:
     async def llm_slot(self) -> AsyncIterator[None]:
         sem = self._semaphores.setdefault(id(asyncio.get_running_loop()), asyncio.Semaphore(self.max_concurrent_llm))
         async with sem:
-            yield
+            self.check_cancelled()
+            cv_tok = _ACTIVE_CANCEL_TOKEN.set(self.cancel_token)
+            try:
+                yield
+            finally:
+                _ACTIVE_CANCEL_TOKEN.reset(cv_tok)
 
     async def emit(
         self,
@@ -147,8 +188,10 @@ class Flow(Node):
         t0 = time.perf_counter()
         self.runtime.check_cancelled()
         self.runtime.reset_in_flight(node.name)
+        self.runtime.partial_node_state.pop(node.name, None)
         prep_res = await node.prep(node.make_view(store))
         in_hash, attempt, err_msg, exec_res = hash_payload(prep_res), 1, "", None
+        cv_tok = _ACTIVE_CANCEL_TOKEN.set(self.runtime.cancel_token)
         try:
             self.runtime.check_cancelled()
             exec_res, attempt = await node.run_exec_with_retry(prep_res)
@@ -158,17 +201,21 @@ class Flow(Node):
             err_msg = f"{type(exc).__name__}: {exc}"
             raise
         finally:
-            usage = (
-                exec_res.get("_usage", {})
-                if isinstance(exec_res, dict)
-                else self.runtime.in_flight_usage.get(node.name, {})
-            )
+            _ACTIVE_CANCEL_TOKEN.reset(cv_tok)
             await store.append_trace({
                 "node": node.name, "t": round(time.time(), 6), "input_hash": in_hash,
                 "output_hash": hash_payload(exec_res) if not err_msg else "",
                 "latency_ms": round((time.perf_counter() - t0) * 1000.0, 3),
-                "tokens_in": int(usage.get("prompt_tokens", 0)),
-                "tokens_out": int(usage.get("completion_tokens", 0)),
+                "tokens_in": int((
+                    exec_res.get("_usage", {})
+                    if isinstance(exec_res, dict)
+                    else self.runtime.in_flight_usage.get(node.name, {})
+                ).get("prompt_tokens", 0)),
+                "tokens_out": int((
+                    exec_res.get("_usage", {})
+                    if isinstance(exec_res, dict)
+                    else self.runtime.in_flight_usage.get(node.name, {})
+                ).get("completion_tokens", 0)),
                 "error": err_msg, "branch_id": branch_id, "attempt": attempt,
             })
 

@@ -21,7 +21,7 @@ class CheckpointStaleError(RuntimeError):
 @dataclass
 class PauseRequest:
     pause_id: str
-    kind: str  # "shell_approval" | "circuit_breaker" | "user_input"
+    kind: str  # "shell_approval" | "circuit_breaker" | "user_input" | "cancelled"
     prompt_to_user: str
     approval_token_id: str
     resume_node: str

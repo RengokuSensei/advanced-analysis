@@ -19,9 +19,9 @@ An environment-aware, domain-compiling multi-agent reasoning and execution frame
   * **Baseline-Diffing Diagnostics (`diagnostics.py`):** deterministic issue identity normalization + `collections.Counter` diffing across Python (`ast`, `ruff`, `pyright`), JavaScript (`node --check`), inline `<script>` blocks in `.html`, JSON, TOML, and shell scripts.
 * **Domain-Compiling Council (`advanced_analysis/reasoner/`):**
   * **Tier 0 (`MetacognitiveGateNode`):** single-call fast path (supports optional `--fast-url` / `--fast-model` with 2s fallback probe).
-  * **Tier 1 (`Scout` → `Builder` → `BlindInspector` → `Refiner`):** deterministic workspace/media probing, advisory tool-scope narrowing (omits `search_files`/`glob` on pure planning/advice tasks), fuzzy duplicate-call loop breaker, reserve-slot cutoffs, Class-1 diagnostic + behavioral fast-inspector gate (`tier1_fast`), and regression-guarded `Refiner`.
+  * **Tier 1 (`Scout` → `Builder` → `BlindInspector` → `Refiner`):** deterministic workspace/media probing, fail-open advisory tool-scope narrowing (omits `search_files`/`glob` only when zero filenames, paths, backtick code refs, or mutation cues appear), fuzzy duplicate-call loop breaker, reserve-slot cutoffs, Class-1 diagnostic + behavioral fast-inspector gate (`tier1_fast`), and regression-guarded `Refiner`.
   * **Tier 2 (`FrameAuditor` → optional `AxiomBreaker`):** detects hidden frame conflicts, triggers pre-compile **Circuit Breaker** human clarification on expensive/irreversible conflicts, compiles validated domain `PhiSpec` rubrics (`domain_levers` summing to `1.0`, `kill_gates`, `"Holds under <frame>; if you meant <other frame>, <consequence>."` boundary statements), and scores deterministically via lexicographic `Selector`.
-  * **`BudgetTracker`:** enforces per-tier LLM call and active processing-time limits at node boundaries while excluding human HITL pause wait time (`processing_s` vs `paused_s`).
+  * **`BudgetTracker` (Node-Entry Enforcement + Soft Overrun):** enforces per-tier LLM call and active processing-time limits strictly at node entry boundaries so edits never abort mid-flight while excluding human HITL pause wait time (`processing_s` vs `paused_s`). Confirmed on Step 5.6 `conflict_1_doc`: `Refiner` legitimately entered at `824.089s < 900.0s` before finishing at `1043.253s`; any overrun beyond `max_wall_s` is surfaced explicitly via `budget_soft_overrun_s` and amber UI warnings.
 
 ---
 
@@ -82,7 +82,7 @@ Open `http://127.0.0.1:8765/` and paste the one-time Bearer token printed to `st
 * **DNS Rebinding & Origin Protection:** validates `Host` against loopback hosts (`403` on mismatch) and checks `Origin` against loopback origins plus explicit `--allow-origin <url>` flags (for connecting static web frontends such as GitHub Pages).
 * **Bearer Token Discipline:** required on all `/api/*` routes (`Authorization: Bearer <token>`), forbidden in URL query strings (`401`), stored in browser `sessionStorage` only (zero `localStorage`, zero cookies), and cleared automatically on any `401`.
 * **Strict CSP & XSS-Safe DOM:** every `GET /` response generates a unique cryptographic nonce (`default-src 'none'; script-src 'nonce-<n>'; style-src 'nonce-<n>'; connect-src 'self' ...; base-uri 'none'; frame-ancestors 'none'`). All model/tool outputs render via `textContent` and DOM nodes (zero `innerHTML` sinks).
-* **Operational Guardrails:** single-run default concurrency (`AA_MAX_CONCURRENT_RUNS=1`, `429 run_in_progress`), cooperative `CancelToken` (`status="interrupted"` trace persistence + `abort` SSE frame), `Last-Event-ID` SSE replay buffer (200 events + 15s keepalive heartbeats), workspace-jailed `/api/undo` (`403` on path escape), and `SIGINT`/`SIGTERM` graceful shutdown.
+* **Operational Guardrails:** single-run default concurrency (`AA_MAX_CONCURRENT_RUNS=1`, `429 run_in_progress`), cooperative + in-flight socket cancellation (`CancelToken` closes active HTTP/LLM connections immediately, persists `PauseRequest(kind="cancelled")`, and emits `{event: "abort", resumable: true, checkpoint_id}`), orthogonal terminal fields (`run_status`, `verification_status`, `budget_soft_overrun_s`, `defects`, `skipped_nodes`), `Last-Event-ID` SSE replay buffer (200 events + 15s keepalive heartbeats), workspace-jailed `/api/undo` (`403` on path escape), and `SIGINT`/`SIGTERM` graceful shutdown.
 
 ### HTTP / SSE Endpoints
 
@@ -92,8 +92,8 @@ Open `http://127.0.0.1:8765/` and paste the one-time Bearer token printed to `st
 | `GET /api/health` | Bearer | Reports `tier1`, `tier2` availability/reason, pending `pauses`, `active_run_id`, `version` |
 | `POST /api/run` | Bearer | Starts a background council run (`202`), or returns `429` if busy |
 | `GET /api/stream/<run_id>` | Bearer | Streams `progress`, `pause`, `abort`, `done`, `shutdown` SSE events + `Last-Event-ID` replay |
-| `POST /api/cancel/<run_id>` | Bearer | Sets cooperative `CancelToken` and interrupts cleanly at boundary |
-| `POST /api/resume/<pause_id>` | Bearer | Resumes a `circuit_breaker` (`answer`) or `shell_approval` (`approve`) pause |
+| `POST /api/cancel/<run_id>` | Bearer | Aborts active LLM socket immediately, saves resumable checkpoint, and closes SSE cleanly |
+| `POST /api/resume/<pause_id>` | Bearer | Resumes a `circuit_breaker` (`answer`), `shell_approval` (`approve`), or `cancelled` checkpoint |
 | `GET /api/status` | Bearer | Returns recent runs, pending pauses, `/undo` transactions, and optional `receipt`/`stealth` |
 | `POST /api/undo` | Bearer | Reverts audited workspace transaction (`403` on any escaped path) |
 

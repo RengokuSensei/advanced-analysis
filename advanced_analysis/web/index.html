@@ -236,6 +236,30 @@
       color: var(--danger);
       font-size: 0.86rem;
     }
+    .warn-banner {
+      padding: 10px 12px;
+      border-radius: 6px;
+      border: 1px solid rgba(210, 153, 34, 0.75);
+      background: rgba(210, 153, 34, 0.16);
+      color: #f2cc60;
+      font-size: 0.88rem;
+      margin: 8px 0;
+      font-weight: 500;
+    }
+    .sticky-progress-bar {
+      position: sticky;
+      top: 0;
+      z-index: 10;
+      background: var(--panel);
+      padding: 8px 0 10px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 8px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
   </style>
 </head>
 <body>
@@ -297,6 +321,9 @@
             <span id="tier2Text">Tier 2 (--heavy 9B / Cloud — Experimental on Local 4GB)</span>
           </label>
           <div id="tier2Reason" class="reason-hint hidden"></div>
+          <div id="tier2CostBanner" class="warn-banner hidden">
+            ~15-20 min locally; use --heavy on a fast/cloud endpoint for interactive latency. Cancelling saves a resumable checkpoint.
+          </div>
         </div>
 
         <div class="row">
@@ -310,16 +337,29 @@
         <div id="runErrorBanner" class="error-banner hidden"></div>
       </section>
 
-      <section class="card">
+      <section class="card" id="progressCard">
         <h2>Live SSE Progress</h2>
-        <div class="row">
-          <span id="nodePill" class="badge">Idle</span>
-          <span id="stepPill" class="badge">Step: -</span>
-          <span id="budgetPill" class="badge">Budget: -</span>
+        <div class="sticky-progress-bar">
+          <div class="row">
+            <span id="nodePill" class="badge">Idle</span>
+            <span id="stepPill" class="badge">Step: -</span>
+            <span id="budgetPill" class="badge">Budget: -</span>
+          </div>
+          <button id="progressCancelBtn" class="danger" type="button" disabled>Cancel</button>
         </div>
+        <div class="subhead">Cancelling aborts active generation immediately and saves a resumable checkpoint.</div>
         <div class="timeline-list" id="timelineList"></div>
       </section>
     </div>
+
+    <section class="card hidden" id="resumeCancelledCard">
+      <h2>Cancelled Run Checkpoint</h2>
+      <p id="resumeCancelledMeta"></p>
+      <div class="row">
+        <button id="resumeCancelledBtn" class="warn" type="button">Resume cancelled run</button>
+        <button id="dismissCancelledBtn" class="secondary" type="button">Dismiss</button>
+      </div>
+    </section>
 
     <section class="card hidden" id="circuitBreakerCard">
       <h2>Circuit Breaker — Frame Conflict</h2>
@@ -345,7 +385,13 @@
     </section>
 
     <section class="card">
-      <h2>Stealth Output</h2>
+      <div class="row">
+        <h2>Stealth Output</h2>
+        <span id="runStatusBadge" class="badge hidden"></span>
+        <span id="verifyStatusBadge" class="badge hidden"></span>
+      </div>
+      <div id="unverifiedBanner" class="warn-banner hidden"></div>
+      <div id="overrunBanner" class="warn-banner hidden"></div>
       <pre id="stealthOutput" class="box">No run executed yet.</pre>
       <details id="receiptDrawer">
         <summary>Engine Receipt &amp; Trace Summary</summary>
@@ -387,15 +433,22 @@
       const tier2Radio = el("tier2Radio");
       const tier2Text = el("tier2Text");
       const tier2Reason = el("tier2Reason");
+      const tier2CostBanner = el("tier2CostBanner");
       const frontierCheckbox = el("frontierCheckbox");
       const runBtn = el("runBtn");
       const cancelBtn = el("cancelBtn");
+      const progressCancelBtn = el("progressCancelBtn");
       const runErrorBanner = el("runErrorBanner");
 
       const nodePill = el("nodePill");
       const stepPill = el("stepPill");
       const budgetPill = el("budgetPill");
       const timelineList = el("timelineList");
+
+      const resumeCancelledCard = el("resumeCancelledCard");
+      const resumeCancelledMeta = el("resumeCancelledMeta");
+      const resumeCancelledBtn = el("resumeCancelledBtn");
+      const dismissCancelledBtn = el("dismissCancelledBtn");
 
       const circuitBreakerCard = el("circuitBreakerCard");
       const cbQuestion = el("cbQuestion");
@@ -410,6 +463,10 @@
       const sgApproveBtn = el("sgApproveBtn");
       const sgDenyBtn = el("sgDenyBtn");
 
+      const runStatusBadge = el("runStatusBadge");
+      const verifyStatusBadge = el("verifyStatusBadge");
+      const unverifiedBanner = el("unverifiedBanner");
+      const overrunBanner = el("overrunBanner");
       const stealthOutput = el("stealthOutput");
       const receiptOutput = el("receiptOutput");
       const undoStatusBanner = el("undoStatusBanner");
@@ -497,6 +554,7 @@
         currentPause = pause || null;
         circuitBreakerCard.classList.add("hidden");
         shellApprovalCard.classList.add("hidden");
+        resumeCancelledCard.classList.add("hidden");
         if (!pause) return;
         const kind = pause.kind || "";
         if (kind === "shell_approval") {
@@ -505,11 +563,29 @@
           sgCwd.textContent = String(details.cwd || "");
           sgDigest.textContent = details.digest ? ("sha256:" + String(details.digest)) : "-";
           shellApprovalCard.classList.remove("hidden");
+        } else if (kind === "cancelled") {
+          const pid = String(pause.pause_id || "");
+          const node = String(pause.resume_node || "Builder");
+          resumeCancelledMeta.textContent =
+            String(pause.prompt_to_user || ("Run cancelled at " + node + ".")) + " [checkpoint: " + pid + "]";
+          resumeCancelledCard.classList.remove("hidden");
         } else {
           cbQuestion.textContent = String(pause.prompt_to_user || "Clarification needed to lock frame.");
           cbPackets.replaceChildren();
           cbAnswerInput.value = "";
           circuitBreakerCard.classList.remove("hidden");
+        }
+      }
+
+      function updateTier2CostWarning() {
+        const selected = document.querySelector('input[name="tierSelect"]:checked');
+        const isTier2 = Boolean(selected && selected.value === "2" && !tier2Radio.disabled);
+        const url = getBaseUrl().toLowerCase();
+        const isLocal = url.includes("127.0.0.1") || url.includes("localhost") || url.includes("[::1]");
+        if (isTier2 && isLocal) {
+          tier2CostBanner.classList.remove("hidden");
+        } else {
+          tier2CostBanner.classList.add("hidden");
         }
       }
 
@@ -553,6 +629,7 @@
           } else {
             setActiveRun(null);
           }
+          updateTier2CostWarning();
           return h;
         } catch (err) {
           connBadge.textContent = "Disconnected";
@@ -580,6 +657,9 @@
           }
           if (st.receipt !== undefined) {
             receiptOutput.textContent = st.receipt;
+          }
+          if (st.detail) {
+            applyOutcomePreview(st.detail);
           }
 
           const pauses = st.pauses || [];
@@ -654,17 +734,60 @@
           activeRunBadge.textContent = "Active: " + activeRunId;
           activeRunBadge.classList.remove("hidden");
           cancelBtn.classList.remove("hidden");
+          progressCancelBtn.disabled = false;
           runBtn.disabled = true;
         } else {
           activeRunBadge.textContent = "";
           activeRunBadge.classList.add("hidden");
           cancelBtn.classList.add("hidden");
+          progressCancelBtn.disabled = true;
           runBtn.disabled = false;
+        }
+      }
+
+      function applyOrthogonalBanners(src) {
+        if (!src || typeof src !== "object") return;
+        const rStatus = String(src.run_status || "");
+        const vStatus = String(src.verification_status || "");
+        const overrun = Number(src.budget_soft_overrun_s || 0);
+        const skipped = Array.isArray(src.skipped_nodes) ? src.skipped_nodes : [];
+        const defects = Array.isArray(src.defects) ? src.defects : [];
+
+        if (rStatus) {
+          runStatusBadge.textContent = "run: " + rStatus;
+          runStatusBadge.className = "badge " + (rStatus === "completed" ? "ok" : "err");
+          runStatusBadge.classList.remove("hidden");
+        }
+        if (vStatus) {
+          verifyStatusBadge.textContent = "verify: " + vStatus;
+          verifyStatusBadge.className = "badge " + (vStatus === "checks_passed" ? "ok" : (vStatus === "reviewed_only" ? "" : "warn"));
+          verifyStatusBadge.classList.remove("hidden");
+        }
+
+        if (vStatus === "unverified") {
+          let msg = "UNVERIFIED OUTPUT: verification checks did not run or failed.";
+          if (defects.length > 0) {
+            msg += " Defects (" + String(defects.length) + "): " + defects.join("; ");
+          }
+          showBanner(unverifiedBanner, msg);
+        } else {
+          showBanner(unverifiedBanner, "");
+        }
+
+        if (overrun > 0) {
+          let om = "BUDGET SOFT OVERRUN: +" + overrun.toFixed(1) + "s past wall-clock cap (last node entered within budget).";
+          if (skipped.length > 0) {
+            om += " Skipped nodes: " + skipped.join(", ") + ".";
+          }
+          showBanner(overrunBanner, om);
+        } else {
+          showBanner(overrunBanner, "");
         }
       }
 
       function applyOutcomePreview(outcome) {
         if (!outcome || typeof outcome !== "object") return;
+        applyOrthogonalBanners(outcome);
         const lines = [];
         if (outcome.answer) lines.push(String(outcome.answer).trim());
         if (outcome.boundary_statement) lines.push("Boundary: " + String(outcome.boundary_statement));
@@ -766,14 +889,25 @@
                   finished = true;
                   nodePill.textContent = "Aborted";
                   appendTimelineRow("abort", "[abort] reason=" + String(payload.reason || "user_cancelled"));
+                  applyOrthogonalBanners(payload);
                   if (payload.outcome) applyOutcomePreview(payload.outcome);
+                  if (payload.resumable && payload.checkpoint_id) {
+                    const pObj = (payload.outcome && payload.outcome.pause) || {
+                      pause_id: payload.checkpoint_id,
+                      kind: "cancelled",
+                      prompt_to_user: "Run cancelled (" + String(payload.reason || "user_cancelled") + ").",
+                      resume_node: "Builder",
+                    };
+                    renderPendingPause(pObj);
+                  }
                   setActiveRun(null);
                   loadStatus(payload.outcome ? String(payload.outcome.tx_id || "") : "", runId);
                 } else if (frame.event === "done") {
                   finished = true;
-                  nodePill.textContent = "Done (" + String(payload.status || "completed") + ")";
-                  appendTimelineRow("done", "[done] status=" + String(payload.status || "completed"));
+                  nodePill.textContent = "Done (" + String(payload.run_status || payload.status || "completed") + ")";
+                  appendTimelineRow("done", "[done] run=" + String(payload.run_status || payload.status || "completed") + " verify=" + String(payload.verification_status || "unverified"));
                   renderPendingPause(null);
+                  applyOrthogonalBanners(payload);
                   if (payload.outcome) applyOutcomePreview(payload.outcome);
                   setActiveRun(null);
                   loadStatus(payload.outcome ? String(payload.outcome.tx_id || "") : "", runId);
@@ -807,6 +941,10 @@
         const tier = selected ? selected.value : "auto";
         timelineList.replaceChildren();
         renderPendingPause(null);
+        showBanner(unverifiedBanner, "");
+        showBanner(overrunBanner, "");
+        runStatusBadge.classList.add("hidden");
+        verifyStatusBadge.classList.add("hidden");
         try {
           const resp = await apiFetch("/api/run", {
             method: "POST",
@@ -889,6 +1027,12 @@
       refreshHistoryBtn.addEventListener("click", () => loadStatus());
       runBtn.addEventListener("click", startRun);
       cancelBtn.addEventListener("click", cancelActiveRun);
+      progressCancelBtn.addEventListener("click", cancelActiveRun);
+      resumeCancelledBtn.addEventListener("click", () => resumeCurrentPause({}));
+      dismissCancelledBtn.addEventListener("click", () => renderPendingPause(null));
+      for (const radio of document.querySelectorAll('input[name="tierSelect"]')) {
+        radio.addEventListener("change", updateTier2CostWarning);
+      }
       cbSubmitBtn.addEventListener("click", () => {
         const answer = cbAnswerInput.value.trim();
         if (!answer) {
