@@ -1,6 +1,8 @@
 # ADVANCED ANALYSIS
 
-An environment-aware, domain-compiling multi-agent reasoning and execution framework designed for **Linux, Windows, Android (Termux), Web, and Cloud**.
+An environment-aware, domain-compiling multi-agent reasoning and execution framework designed for **Linux, macOS, Android (Termux), Web, and Cloud** (released under the [MIT License](LICENSE)).
+
+> **Experimental Software Notice:** ADVANCED ANALYSIS is experimental and executes real workspace file edits and shell commands (`ShellGuard`-gated, with `/undo` snapshots). Always run it inside **version-controlled directories** and inspect changes before committing.
 
 **Core principle:** Zero mandatory third-party dependencies (`dependencies = []` in [pyproject.toml](pyproject.toml), pure Python `>=3.10` stdlib across core orchestration, HTTP/SSE server, security perimeter, and workspace tools) with single-file offline web control and modular OpenAI-compatible adapters (`Jan`, `llama-server`, `Ollama`, or Cloud endpoints).
 
@@ -102,7 +104,8 @@ Open `http://127.0.0.1:8765/` and paste the one-time Bearer token printed to `st
 ## Platform Support & Verified Model Tiering
 
 * **Tier 1 (`Jan-v3.5-4B` — Validated on Local 4 GB VRAM):** Tested end-to-end for bounded workspace edits, `Scout` probing, and `BlindInspector` verification. In Step 5.6 held-out 4B coding ablations: `plain_fixed` **0/2** → `plain_with_scout` **1/2** → `council_t1` **2/2**.
-* **Tier 2 (`--heavy` `Qwen3.5-9B` or Dedicated Tier 2 Backend):** `Jan-v3.5-4B` scored **0/4** recall on Table B silent frame-flip probes and is locked out of Tier 2 on default 4B configs (never hot-swaps models mid-request on single-slot 4 GB servers). On `Qwen3.5-9B`, Tier 2 achieved **2/2** valid `frame_flip_correct` + non-fallback `boundary_statement` outputs on conflicting prompts, including a streaming CSV aggregator passing independent `tracemalloc` verification (`1.066 MB` peak < `5 MB` cap, `max_diff=0.0` on a 200k-row synthetic CSV).
+* **Tier 2 (`--heavy` `Qwen3.5-9B` or Dedicated Tier 2 Backend):** `Jan-v3.5-4B` scored **0/4** recall on Table B silent frame-flip probes and is locked out of Tier 2 on default 4B configs (never hot-swaps models mid-request on single-slot 4 GB servers). On `Qwen3.5-9B`, Tier 2 achieved **2/2** valid `frame_flip_correct` + non-fallback `boundary_statement` outputs on concrete conflicting prompts, including a streaming CSV aggregator passing independent `tracemalloc` verification (`1.066 MB` peak < `5 MB` cap, `max_diff=0.0` on a 200k-row synthetic CSV). **Known Tier 2 quality gap:** soft-adjective prompts (such as `"more readable"`) do not yet reliably trigger `flip_detected=true` on local `Qwen3.5-9B`, unlike concrete constraint/unit conflicts; file-mutation tasks with unchanged target hashes or unexecuted tool JSON now fail closed in `BlindInspector` (`verification_status="unverified"`).
+* **OS / CI Support (`Linux` & `macOS` CI vs. `Windows` Experimental):** Unit tests run via GitHub Actions on `ubuntu-latest` and `macos-latest` (Python `3.11` and `3.12`). **Windows is experimental**, as process-group isolation and shell execution rely on POSIX `killpg`/`sh`.
 * **Android (`edge_android` / Termux):** Path-verified across `$PREFIX/tmp` / `$TMPDIR` and `shutil.which("sh")` with zero hardcoded `/tmp` or `/bin/bash`; real on-device Termux runtime remains unverified.
 * **Loopback Proxy Handling:** `open_url_loopback_safe` automatically bypasses container/host `HTTP_PROXY` / `HTTPS_PROXY` environment variables on loopback endpoints (`127.0.0.1`, `localhost`, `::1`).
 

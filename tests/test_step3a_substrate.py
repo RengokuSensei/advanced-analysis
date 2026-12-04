@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -83,6 +84,7 @@ class TestShellGuardAndTokens(unittest.TestCase):
 
 
 class TestShellToolSandboxCheckpointAndCancel(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("git"), "git required")
     def test_sandbox_none_audit_git_checkpoint_and_env_scrub(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

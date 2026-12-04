@@ -33,6 +33,7 @@ class TestDiagnosticsAndHtmlScriptCheck(unittest.TestCase):
         self.assertTrue(res.retry_safe)
         self.assertEqual(res.data["total_diagnostics"], 0)
 
+    @unittest.skipUnless(shutil.which("node"), "node required for JS inline script check")
     def test_broken_module_script_offset_and_non_js_ignored(self) -> None:
         html = (
             "<!DOCTYPE html>\n"
