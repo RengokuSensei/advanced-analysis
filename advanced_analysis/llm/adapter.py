@@ -172,6 +172,7 @@ class ModelResponse:
     model: str = ""
     usage: Dict[str, Any] = field(default_factory=dict)
     raw: Dict[str, Any] = field(default_factory=dict)
+    finish_reason: str = ""
 
     @property
     def reasoning(self) -> str:
@@ -300,6 +301,7 @@ class ModelAdapter(ABC):
             model=stage_b_resp.model or stage_a_resp.model,
             usage=summed_usage,
             raw=stage_b_resp.raw,
+            finish_reason=stage_b_resp.finish_reason or stage_a_resp.finish_reason,
         )
         parsed = extract_json_resilient(stage_b_resp.content)
         return parsed, reasoning_text, combined_resp
@@ -422,6 +424,7 @@ class OpenAICompatAdapter(ModelAdapter):
             model=str(raw_body.get("model") or payload["model"]),
             usage=dict(raw_body.get("usage") or {}),
             raw=raw_body,
+            finish_reason=str(choice.get("finish_reason") or ""),
         )
 
 

@@ -872,3 +872,102 @@ class TestStep6AServerAndUI(unittest.TestCase):
                 srv.state.initiate_shutdown(1.0)
                 srv.shutdown()
                 srv.server_close()
+
+
+class TestStep6BInspectorAndTruncation(unittest.TestCase):
+    def test_file_mutation_unchanged_target_is_unverified_with_defect(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "snippet.py"
+            orig_code = "def f(a):\n    return [x * 2 for x in a]\n"
+            target.write_text(orig_code, encoding="utf-8")
+
+            # Case 1: Model claims "Done rewriting" in prose WITHOUT editing snippet.py,
+            # even when Inspector's own LLM returns passed=True -> fail closed to "unverified"!
+            def prose_lie_resp(msgs, kw):
+                sys_txt = msgs[0].content
+                if "You are Builder" in sys_txt or "You are Refiner" in sys_txt:
+                    return ModelResponse(content="Done rewriting snippet.py cleanly!")
+                if kw.get("response_format"):
+                    return ModelResponse(content=json.dumps({"passed": True, "defects": [], "missing_sensor": ""}))
+                return ModelResponse(content="Looks reasonable.")
+
+            out1 = asyncio.run(run_task(
+                "Rewrite snippet.py to be more readable",
+                root=root,
+                adapter=MockModelAdapter(prose_lie_resp),
+                config=EngineConfig.for_profile("flagship"),
+                tier_override=1,
+            ))
+            self.assertEqual(out1["status"], "completed")
+            self.assertFalse(out1["inspector"]["passed"])
+            self.assertEqual(out1["verification_status"], "unverified")
+            self.assertNotEqual(out1["verification_status"], "reviewed_only")
+            self.assertTrue(any("snippet.py" in d for d in out1["defects"]))
+
+            # Case 2: Raw truncated tool JSON leaks into final answer -> unverified + defect
+            def raw_json_leak_resp(msgs, kw):
+                sys_txt = msgs[0].content
+                if "You are Builder" in sys_txt or "You are Refiner" in sys_txt:
+                    return ModelResponse(
+                        content='{"tool": "write_file", "args": {"path": "snippet.py", "content": "def f(a): return a"',
+                        finish_reason="length",
+                    )
+                if kw.get("response_format"):
+                    return ModelResponse(content=json.dumps({"passed": True, "defects": [], "missing_sensor": ""}))
+                return ModelResponse(content="Looks fine.")
+
+            cfg_short = EngineConfig(
+                profile="flagship",
+                tier_budgets={1: {"max_llm_calls": 10, "max_wall_s": 540.0}},
+            )
+            out2 = asyncio.run(run_task(
+                "Rewrite snippet.py concisely",
+                root=root,
+                adapter=MockModelAdapter(raw_json_leak_resp),
+                config=cfg_short,
+                tier_override=1,
+            ))
+            self.assertEqual(out2["verification_status"], "unverified")
+            self.assertTrue(any("Unexecuted tool-call JSON" in d for d in out2["defects"]))
+            self.assertTrue(any("snippet.py" in d for d in out2["defects"]))
+
+    def test_truncated_tool_json_triggers_builder_retry_then_succeeds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "calc.py").write_text("def sq(x):\n    return x\n", encoding="utf-8")
+            b_calls = 0
+
+            def retry_resp(msgs, kw):
+                nonlocal b_calls
+                sys_txt = msgs[0].content
+                user_txt = msgs[-1].content
+                if "You are Builder" in sys_txt:
+                    b_calls += 1
+                    if b_calls == 1:
+                        return ModelResponse(
+                            content='{"tool": "write_file", "args": {"path": "calc.py", "content": "def sq(x):\\n    return x * x"',
+                            finish_reason="length",
+                        )
+                    self.assertIn("Previous output had truncated tool JSON", user_txt)
+                    if b_calls == 2:
+                        return ModelResponse(
+                            content="Fixing via tool call",
+                            tool_calls=[{
+                                "function": {
+                                    "name": "write_file",
+                                    "arguments": json.dumps({"path": "calc.py", "content": "def sq(x):\n    return x * x\n"}),
+                                }
+                            }],
+                        )
+                    return ModelResponse(content="Updated calc.py cleanly.")
+                if kw.get("response_format"):
+                    return ModelResponse(content=json.dumps({"passed": True, "defects": [], "missing_sensor": ""}))
+                return ModelResponse(content="Clean fix verified.")
+
+            cfg = EngineConfig(profile="flagship", tier_budgets={1: {"max_llm_calls": 10, "max_wall_s": 540.0}})
+            out = asyncio.run(run_task("Fix calc.py", root=root, adapter=MockModelAdapter(retry_resp), config=cfg, tier_override=1))
+            self.assertEqual(b_calls, 3)
+            self.assertEqual((root / "calc.py").read_text(encoding="utf-8"), "def sq(x):\n    return x * x\n")
+            self.assertEqual(out["verification_status"], "checks_passed")
+            self.assertTrue(out["inspector"]["passed"])

@@ -56,7 +56,7 @@ from advanced_analysis.reasoner.tool_dispatch import (
     format_rolling_tool_history,
     get_scoped_tool_schemas,
 )
-from advanced_analysis.safety.audit import IGNORED_DIRS
+from advanced_analysis.safety.audit import IGNORED_DIRS, sha256_file
 from advanced_analysis.tools.diagnostics import diagnostics
 from advanced_analysis.tools.fs_tools import read_file
 from advanced_analysis.tools.vision_tool import media_probe
@@ -86,6 +86,15 @@ MUTATION_OR_CODE_RE = re.compile(
     r"|\bwrite\s+(?:a|an|the)?\s*(?:script|program|code|function|class|test|file|module|tool)\b",
     re.IGNORECASE,
 )
+MUTATION_VERB_RE = re.compile(
+    r"\b(?:edit|fix|patch|write|create|refactor|rewrite|implement|modify|update|delete|rename|replace|add|remove)\b",
+    re.IGNORECASE,
+)
+TOOL_JSON_LEAK_RE = re.compile(
+    r'(?:^\s*(?:```(?:json)?\s*)?\{\s*"tool"\s*:|^\s*<tool_call>|'
+    r'"tool"\s*:\s*"(?:read_file|line_edit|write_file|search_files|run_shell|diagnostics|media_probe|extract_contact_sheet)")',
+    re.IGNORECASE | re.MULTILINE,
+)
 
 
 def is_advisory_no_mutation_task(task_text: str, scout: Mapping[str, Any]) -> bool:
@@ -97,6 +106,75 @@ def is_advisory_no_mutation_task(task_text: str, scout: Mapping[str, Any]) -> bo
     if MUTATION_OR_CODE_RE.search(task_text):
         return False
     return bool(ADVISORY_KEYWORDS_RE.search(task_text))
+
+
+def detect_malformed_tool_json(raw_content: str, *, finish_reason: str = "") -> Optional[str]:
+    """Detect truncated or malformed tool JSON left unparsed in plain assistant content."""
+    txt = (raw_content or "").strip()
+    if not txt:
+        return None
+    if TOOL_JSON_LEAK_RE.search(txt):
+        if finish_reason == "length":
+            return "truncated tool JSON (finish_reason=length)"
+        return "malformed/unparsed tool JSON"
+    if finish_reason == "length" and (
+        txt.lstrip().startswith("{")
+        or "```json" in txt
+        or any(fn in txt for fn in ('"write_file"', '"line_edit"', '"run_shell"', '"read_file"'))
+    ):
+        return "truncated response during structured/tool output (finish_reason=length)"
+    return None
+
+
+def _extract_target_candidates(task_text: str, scout: Mapping[str, Any], root: Path) -> List[str]:
+    root_res = root.resolve()
+    candidates: List[str] = []
+
+    def _add(raw_path: str) -> None:
+        if not raw_path:
+            return
+        try:
+            resolved = (root_res / raw_path).resolve()
+            rel = str(resolved.relative_to(root_res))
+        except (ValueError, OSError):
+            return
+        if resolved.is_dir():
+            return
+        if Path(rel).suffix.lower() in MEDIA_EXTS:
+            return
+        if rel not in candidates:
+            candidates.append(rel)
+
+    for rel in dict(scout.get("probed_files", {})).keys():
+        _add(str(rel))
+    for m in FILE_HINT_RE.finditer(task_text):
+        _add(m.group(1))
+    return candidates
+
+
+def _hash_rel_paths(root: Path, rel_paths: Sequence[str]) -> Dict[str, str]:
+    root_res = root.resolve()
+    out: Dict[str, str] = {}
+    for rel in rel_paths:
+        p = (root_res / rel).resolve()
+        out[rel] = sha256_file(p) if p.is_file() else ""
+    return out
+
+
+def _evaluate_mutation_targets(
+    root: Path,
+    *,
+    mutation_expected: bool,
+    target_candidates: Sequence[str],
+    pre_hashes: Mapping[str, str],
+) -> Tuple[Dict[str, str], List[str], bool]:
+    post_hashes = _hash_rel_paths(root, target_candidates)
+    if not mutation_expected or not target_candidates:
+        return post_hashes, [], False
+    changed = [rel for rel in target_candidates if pre_hashes.get(rel, "") != post_hashes.get(rel, "")]
+    if changed:
+        return post_hashes, [], False
+    return post_hashes, list(target_candidates), True
 
 
 async def _resolve_fast_route(
@@ -377,6 +455,7 @@ async def _run_tool_loop(
     pause_info: Optional[Dict[str, Any]] = None
     total_usage = {"prompt_tokens": 0, "completion_tokens": 0, "llm_calls": 0, "thinking_tokens": 0}
     active_schemas = tool_schemas if tool_schemas is not None else TOOL_SCHEMAS
+    malformed_retries = 0
 
     if pending_tool and (pending_tool.get("tool") != "run_shell" or session.approved_digests):
         pt_name = str(pending_tool.get("tool", ""))
@@ -392,11 +471,11 @@ async def _run_tool_loop(
             "full": full_str,
             "compact": compact_tool_summary(pt_name, res),
         })
-        runtime.partial_node_state[role_name] = {
+        runtime.partial_node_state.setdefault(role_name, {}).update({
             "records": list(records),
             "touched_files": list(session.touched_files),
             "edited_baselines": dict(session.edited_baselines),
-        }
+        })
         if tripped:
             breaker_tripped = True
             final_answer = f"Stopped by duplicate-call breaker on {pt_name}."
@@ -454,6 +533,7 @@ async def _run_tool_loop(
             tool_calls: List[Dict[str, Any]] = []
             parsed_action: Optional[Dict[str, Any]] = None
             raw_content = ""
+            finish_reason = ""
             if supports_tools:
                 resp = await adapter.acomplete(
                     msgs,
@@ -463,6 +543,7 @@ async def _run_tool_loop(
                     enable_thinking=enable_thinking,
                 )
                 raw_content = resp.content
+                finish_reason = str(getattr(resp, "finish_reason", "") or "")
                 tin_step = int(resp.usage.get("prompt_tokens", 0))
                 tout_step = int(resp.usage.get("completion_tokens", 0))
                 think_step = int(resp.usage.get("stage_a_completion_tokens", 0))
@@ -489,6 +570,7 @@ async def _run_tool_loop(
                     temperature=0.2,
                     stage_b_max_tokens=384,
                 )
+                finish_reason = str(getattr(sb_resp, "finish_reason", "") or "")
                 tin_step = int(sb_resp.usage.get("prompt_tokens", 0))
                 tout_step = int(sb_resp.usage.get("completion_tokens", 0))
                 think_step = int(sb_resp.usage.get("stage_a_completion_tokens", 0))
@@ -527,6 +609,29 @@ async def _run_tool_loop(
             final_answer = str(parsed_action["final"])
             break
         else:
+            malformed = detect_malformed_tool_json(raw_content, finish_reason=finish_reason)
+            can_retry_budget = True
+            if reserve_calls > 0 and runtime.budget_snapshot_fn is not None:
+                _, _, rem_c = runtime.budget_snapshot_fn()
+                can_retry_budget = rem_c > reserve_calls
+            if malformed and malformed_retries < 2 and (step + 1) < max_steps and can_retry_budget:
+                malformed_retries += 1
+                await runtime.emit(role_name, "verify", detail=f"retrying {malformed}")
+                records.append({
+                    "tool": "__format_retry__",
+                    "args": {"reason": malformed},
+                    "full": (
+                        f"ERROR: Previous output had {malformed} and was NOT executed. "
+                        "Use a native tool call (or complete valid JSON matching the tool schema) now."
+                    ),
+                    "compact": f"(retry={malformed})",
+                })
+                runtime.partial_node_state.setdefault(role_name, {}).update({
+                    "records": list(records),
+                    "touched_files": list(session.touched_files),
+                    "edited_baselines": dict(session.edited_baselines),
+                })
+                continue
             final_answer = raw_content
             break
 
@@ -557,11 +662,11 @@ async def _run_tool_loop(
             "full": full_str,
             "compact": compact_tool_summary(t_name, res),
         })
-        runtime.partial_node_state[role_name] = {
+        runtime.partial_node_state.setdefault(role_name, {}).update({
             "records": list(records),
             "touched_files": list(session.touched_files),
             "edited_baselines": dict(session.edited_baselines),
-        }
+        })
 
         if tripped:
             breaker_tripped = True
@@ -625,6 +730,8 @@ class BuilderNode(Node):
             "frontier": _unfreeze(frontier_ns) if frontier_ns else {},
             "prior_records": _unfreeze(bldr_ns.get("builder_tool_history", ())),
             "pending_tool": pending_tool if isinstance(pending_tool, dict) else None,
+            "prior_pre_hashes": _unfreeze(bldr_ns.get("pre_target_hashes") or {}),
+            "prior_targets": _unfreeze(bldr_ns.get("target_candidates") or []),
         }
 
     async def exec(self, prep_res: Dict[str, Any]) -> Dict[str, Any]:
@@ -639,13 +746,38 @@ class BuilderNode(Node):
                 'using JSON {"final": "..."} or plain text without probing workspace files.'
             )
         else:
+            tool_hint = (
+                "Invoke tools directly using native tool calling (do NOT emit raw tool JSON as plain text)."
+                if self.config.backend.supports_tools
+                else 'Output JSON {"tool": "<name>", "args": {...}} or {"final": "..."}.'
+            )
             sys_prompt = (
                 "You are Builder. Use the provided tools to inspect, edit, and verify workspace files. "
                 "CRITICAL: Files listed under probed_files are ALREADY read with their content_hash; "
                 "do NOT call read_file on probed_files — edit them directly on Step 1 using write_file or line_edit. "
-                "Once your edit and verification succeed, stop and summarize concisely, "
-                'or output JSON {"tool": "<name>", "args": {...}} / {"final": "..."}.'
+                f"Once your edit and verification succeed, stop and summarize concisely. {tool_hint}"
             )
+        target_candidates = list(
+            prep_res.get("prior_targets")
+            or _extract_target_candidates(prep_res["task_text"], prep_res["scout"], self.session.root)
+        )
+        mutation_expected = (
+            (not advisory_no_mutation)
+            and bool(target_candidates)
+            and bool(MUTATION_VERB_RE.search(prep_res["task_text"]))
+        )
+        pre_target_hashes = dict(
+            prep_res.get("prior_pre_hashes")
+            or _hash_rel_paths(self.session.root, target_candidates)
+        )
+        self.runtime.partial_node_state.setdefault("Builder", {}).update({
+            "mutation_expected": mutation_expected,
+            "target_candidates": list(target_candidates),
+            "pre_target_hashes": dict(pre_target_hashes),
+            "records": list(prep_res["prior_records"]),
+            "touched_files": list(self.session.touched_files),
+            "edited_baselines": dict(self.session.edited_baselines),
+        })
         probed_compact = {
             k: {
                 "content_hash": v.get("content_hash"),
@@ -690,10 +822,22 @@ class BuilderNode(Node):
         )
         loop_res["_usage"]["stage_a_cap"] = int(self.config.stage_a_budgets.get("builder", 768))
         per_file_diags = await _collect_per_file_diagnostics(self.session)
+        post_hashes, untouched_targets, mutation_unchanged = _evaluate_mutation_targets(
+            self.session.root,
+            mutation_expected=mutation_expected,
+            target_candidates=target_candidates,
+            pre_hashes=pre_target_hashes,
+        )
         return {
             **loop_res,
             "per_file_diagnostics": per_file_diags,
             "behavioral_checks": list(self.session.behavioral_checks),
+            "mutation_expected": mutation_expected,
+            "target_candidates": target_candidates,
+            "pre_target_hashes": pre_target_hashes,
+            "post_target_hashes": post_hashes,
+            "untouched_targets": untouched_targets,
+            "mutation_unchanged": mutation_unchanged,
         }
 
     async def post(self, commit, prep_res, exec_res) -> str:
@@ -713,6 +857,12 @@ class BuilderNode(Node):
             "tier": prep_res["tier"],
             "touched_files": touched,
             "edited_baselines": dict(self.session.edited_baselines),
+            "mutation_expected": exec_res["mutation_expected"],
+            "target_candidates": exec_res["target_candidates"],
+            "pre_target_hashes": exec_res["pre_target_hashes"],
+            "post_target_hashes": exec_res["post_target_hashes"],
+            "untouched_targets": exec_res["untouched_targets"],
+            "mutation_unchanged": exec_res["mutation_unchanged"],
             "builder_tool_history": exec_res["records"],
             "breaker_tripped": exec_res["breaker_tripped"],
             "pause_info": exec_res["pause_info"],
@@ -735,6 +885,7 @@ class BlindInspectorNode(InspectorNode):
             allowed_keys={
                 "requirements", "kill_gates", "artifact", "telemetry",
                 "per_file_diagnostics", "behavioral_checks", "tier", "plan",
+                "mutation_expected", "untouched_targets", "mutation_unchanged", "target_candidates",
             },
             denied_keys={"builder_thinking", "builder_history", "builder_tool_history"},
         )
@@ -744,11 +895,18 @@ class BlindInspectorNode(InspectorNode):
     async def prep(self, view: ContextView) -> Dict[str, Any]:
         msgs = self.build_messages(view)
         mat = view.materialize()
+        ref_ns = _unfreeze(view.namespace("refiner"))
+        bldr_ns = _unfreeze(view.namespace("builder"))
+        active_ns = ref_ns if ref_ns else bldr_ns
         return {
             "messages": [{"role": m.role, "content": m.content} for m in msgs],
-            "per_file_diagnostics": mat.get("per_file_diagnostics", {}),
+            "per_file_diagnostics": active_ns.get("per_file_diagnostics") or mat.get("per_file_diagnostics", {}),
             "behavioral_checks": mat.get("behavioral_checks", []),
             "tier": int(mat.get("tier", 1)),
+            "artifact": str(active_ns.get("final_answer") or active_ns.get("artifact") or mat.get("artifact", "")),
+            "mutation_expected": bool(bldr_ns.get("mutation_expected", mat.get("mutation_expected", False))),
+            "mutation_unchanged": bool(active_ns.get("mutation_unchanged", mat.get("mutation_unchanged", False))),
+            "untouched_targets": list(active_ns.get("untouched_targets") or mat.get("untouched_targets") or []),
         }
 
     async def exec(self, prep_res: Dict[str, Any]) -> Dict[str, Any]:
@@ -834,7 +992,17 @@ class BlindInspectorNode(InspectorNode):
         defects = list(audit.get("defects") or [])
         passed = bool(audit.get("passed", True))
 
-        # Class-1 deterministic diagnostic enforcement: never rubber-stamp broken files
+        # Class-1 deterministic diagnostic & mutation enforcement: never rubber-stamp broken or untouched targets
+        leaked_tool = detect_malformed_tool_json(prep_res.get("artifact", ""))
+        if leaked_tool:
+            passed = False
+            defects.append(f"Unexecuted tool-call JSON leaked into final output ({leaked_tool}).")
+
+        if prep_res.get("mutation_expected") and prep_res.get("mutation_unchanged"):
+            passed = False
+            targets_str = ", ".join(prep_res.get("untouched_targets") or ["workspace"])
+            defects.append(f"Expected file mutation left target file(s) unchanged: {targets_str}")
+
         for rel, ddata in per_file.items():
             diff = ddata.get("diff") if isinstance(ddata, dict) else None
             if diff and diff.get("counts", {}).get("new", 0) > 0:
@@ -860,6 +1028,11 @@ class BlindInspectorNode(InspectorNode):
             "defects": defects,
             "missing_sensor": str(audit.get("missing_sensor", "")),
             "inspector_mode": mode_used,
+            "verification_status": (
+                "unverified"
+                if not final_pass
+                else ("checks_passed" if (behav_passed or diag_clean) else "reviewed_only")
+            ),
             "_usage": usage,
         }
 
@@ -868,13 +1041,13 @@ class BlindInspectorNode(InspectorNode):
         return "approved" if exec_res["passed"] else "refine"
 
 
-def _count_new_errors(per_file: Dict[str, Any]) -> int:
+def _count_new_errors(per_file: Mapping[str, Any]) -> int:
     total = 0
     for d in per_file.values():
-        if not isinstance(d, dict):
+        if not isinstance(d, Mapping):
             continue
         diff = d.get("diff")
-        if isinstance(diff, dict):
+        if isinstance(diff, Mapping):
             total += int(diff.get("counts", {}).get("new", 0))
         else:
             total += int(d.get("total_diagnostics", 0))
@@ -891,9 +1064,9 @@ class RefinerNode(Node):
         self.config = config
 
     async def prep(self, view: ContextView) -> Dict[str, Any]:
-        insp = view.namespace("inspector")
-        bldr = view.namespace("builder")
-        ref_ns = view.namespace("refiner")
+        insp = _unfreeze(view.namespace("inspector"))
+        bldr = _unfreeze(view.namespace("builder"))
+        ref_ns = _unfreeze(view.namespace("refiner"))
         pre_diags = dict(ref_ns.get("per_file_diagnostics") or bldr.get("per_file_diagnostics") or {})
         return {
             "task_text": str(view.namespace("task").get("task_text", "")),
@@ -901,6 +1074,9 @@ class RefinerNode(Node):
             "defects": list(insp.get("defects", ())),
             "refine_pass": int(ref_ns.get("refine_pass", 0)) + 1,
             "pre_new_errors": _count_new_errors(pre_diags),
+            "mutation_expected": bool(bldr.get("mutation_expected", False)),
+            "target_candidates": list(bldr.get("target_candidates") or []),
+            "pre_target_hashes": dict(bldr.get("pre_target_hashes") or {}),
         }
 
     async def exec(self, prep_res: Dict[str, Any]) -> Dict[str, Any]:
@@ -938,6 +1114,13 @@ class RefinerNode(Node):
                 regression_reverted = True
                 per_file_diags = await _collect_per_file_diagnostics(self.session)
 
+        _, untouched_targets, mutation_unchanged = _evaluate_mutation_targets(
+            self.session.root,
+            mutation_expected=prep_res["mutation_expected"],
+            target_candidates=prep_res["target_candidates"],
+            pre_hashes=prep_res["pre_target_hashes"],
+        )
+
         class1_failed = any(
             (d.get("diff", {}).get("counts", {}).get("new", 0) > 0) or (d.get("total_diagnostics", 0) > 0)
             for d in per_file_diags.values()
@@ -957,6 +1140,8 @@ class RefinerNode(Node):
             "per_file_diagnostics": per_file_diags,
             "class1_failed": class1_failed,
             "refine_pass": prep_res["refine_pass"],
+            "untouched_targets": untouched_targets,
+            "mutation_unchanged": mutation_unchanged,
         }
 
     async def post(self, commit, prep_res, exec_res) -> str:
@@ -967,7 +1152,13 @@ class RefinerNode(Node):
             )
         if exec_res["class1_failed"]:
             unresolved.append("Class-1 diagnostics still failing after refinement.")
+        if exec_res.get("mutation_unchanged"):
+            targets_str = ", ".join(exec_res.get("untouched_targets") or ["workspace"])
+            unresolved.append(f"Expected file mutation left target file(s) unchanged: {targets_str}")
         final_ans = prep_res["artifact"] if exec_res["regression_reverted"] else (exec_res["final_answer"] or prep_res["artifact"])
+        leaked_tool = detect_malformed_tool_json(final_ans)
+        if leaked_tool:
+            unresolved.append(f"Unexecuted tool-call JSON leaked into final output ({leaked_tool}).")
         await commit({
             "refine_pass": exec_res["refine_pass"],
             "refiner_tx_id": exec_res["refiner_tx_id"],
@@ -975,7 +1166,9 @@ class RefinerNode(Node):
             "final_answer": final_ans,
             "per_file_diagnostics": exec_res["per_file_diagnostics"],
             "class1_failed": exec_res["class1_failed"],
-            "unresolved_defects": unresolved if (exec_res["refine_pass"] >= 2 or exec_res["regression_reverted"]) else [],
+            "untouched_targets": exec_res.get("untouched_targets", []),
+            "mutation_unchanged": exec_res.get("mutation_unchanged", False),
+            "unresolved_defects": unresolved if (exec_res["refine_pass"] >= 2 or exec_res["regression_reverted"] or exec_res.get("mutation_unchanged") or bool(leaked_tool)) else [],
         })
         if exec_res["regression_reverted"]:
             return "done"
@@ -1186,6 +1379,9 @@ async def _run_budgeted_flow(
                         "builder_tool_history": list(partial.get("records", ())),
                         "touched_files": list(partial.get("touched_files", session.touched_files)),
                         "edited_baselines": dict(partial.get("edited_baselines", session.edited_baselines)),
+                        "mutation_expected": bool(partial.get("mutation_expected", False)),
+                        "target_candidates": list(partial.get("target_candidates", ())),
+                        "pre_target_hashes": dict(partial.get("pre_target_hashes", {})),
                         "interrupted": True,
                     },
                 )
@@ -1394,6 +1590,27 @@ def _extract_final_outcome(
         [str(d) for d in (insp.get("defects") or [])]
         + [str(u) for u in (ref.get("unresolved_defects") or [])]
     ))
+    leaked_tool_final = detect_malformed_tool_json(answer)
+    if leaked_tool_final:
+        leak_msg = f"Unexecuted tool-call JSON leaked into final output ({leaked_tool_final})."
+        if leak_msg not in defects_list:
+            defects_list.append(leak_msg)
+
+    mut_expected = bool(bldr.get("mutation_expected", False))
+    target_cands = list(bldr.get("target_candidates") or [])
+    pre_hashes = dict(bldr.get("pre_target_hashes") or {})
+    _, untouched_now, mut_unchanged_now = _evaluate_mutation_targets(
+        session.root,
+        mutation_expected=mut_expected,
+        target_candidates=target_cands,
+        pre_hashes=pre_hashes,
+    )
+    if mut_unchanged_now:
+        targets_str = ", ".join(untouched_now or ["workspace"])
+        mut_msg = f"Expected file mutation left target file(s) unchanged: {targets_str}"
+        if mut_msg not in defects_list:
+            defects_list.append(mut_msg)
+
     proc_s = float(budget_out.get("processing_s", 0.0))
     max_wall_s = float(budget_out.get("max_wall_s", 0.0))
     budget_soft_overrun_s = round(max(0.0, proc_s - max_wall_s), 3) if max_wall_s > 0 else 0.0
@@ -1402,6 +1619,8 @@ def _extract_final_outcome(
     if final_status in ("interrupted", "timeout", "budget_exceeded"):
         verification_status = "unverified"
     elif int(gate.get("tier", 1)) == 0:
+        verification_status = "unverified"
+    elif leaked_tool_final or mut_unchanged_now:
         verification_status = "unverified"
     elif (
         insp
