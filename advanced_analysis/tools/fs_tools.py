@@ -8,7 +8,7 @@ import re
 import secrets
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from advanced_analysis.safety.audit import IGNORED_DIRS, AuditStore, sha256_short
 from advanced_analysis.tools.base import ToolResult
@@ -132,7 +132,8 @@ async def read_file(
     lines = raw_bytes.decode("utf-8", errors="replace").splitlines()
     s_idx = max(1, start_line) - 1
     e_idx = len(lines) if end_line is None else min(len(lines), end_line)
-    sliced = "\n".join(lines[s_idx:e_idx])
+    numbered = [f"L{s_idx + 1 + idx}: {ln}" for idx, ln in enumerate(lines[s_idx:e_idx])]
+    sliced = "\n".join(numbered)
     truncated = False
     encoded = sliced.encode("utf-8")
     if len(encoded) > max_bytes:
@@ -215,6 +216,60 @@ async def write_file(
     )
 
 
+def _resolve_hunk_span(
+    orig_lines: Sequence[str],
+    s: int,
+    e: int,
+    target_block: str,
+) -> Tuple[Optional[int], Optional[int], str]:
+    """Match hunk anchor at s..e, with unambiguous +/-5-line offset and whitespace-trimmed fallback."""
+    n = len(orig_lines)
+    if 1 <= s <= e <= n and "\n".join(orig_lines[s - 1 : e]) == target_block:
+        return s, e, ""
+
+    target_lines = target_block.splitlines()
+    if not target_lines:
+        if s < 1 or e < s or e > n:
+            return None, None, f"range {s}-{e} out of bounds (1..{n})"
+        return None, None, "empty target_block did not match"
+
+    k = len(target_lines)
+    if n < k:
+        return None, None, f"target block ({k} lines) exceeds file length ({n} lines)"
+
+    lo = max(1, min(s, n - k + 1) - 5)
+    hi = min(n - k + 1, max(1, s) + 5)
+
+    exact_hits = [
+        (cs, cs + k - 1)
+        for cs in range(lo, hi + 1)
+        if list(orig_lines[cs - 1 : cs - 1 + k]) == target_lines
+    ]
+    if len(exact_hits) == 1:
+        return exact_hits[0][0], exact_hits[0][1], ""
+    if len(exact_hits) > 1:
+        return None, None, f"ambiguous exact match ({len(exact_hits)} candidates within +/-5 lines)"
+
+    if any(ln.strip() for ln in target_lines):
+        trimmed_target = [ln.strip() for ln in target_lines]
+        # Prefer exact line bounds trimmed first before scanning offsets
+        if 1 <= s <= n - k + 1 and [ln.strip() for ln in orig_lines[s - 1 : s - 1 + k]] == trimmed_target and e == s + k - 1:
+            return s, e, ""
+        trim_hits = [
+            (cs, cs + k - 1)
+            for cs in range(lo, hi + 1)
+            if [ln.strip() for ln in orig_lines[cs - 1 : cs - 1 + k]] == trimmed_target
+        ]
+        if len(trim_hits) == 1:
+            return trim_hits[0][0], trim_hits[0][1], ""
+        if len(trim_hits) > 1:
+            return None, None, f"ambiguous whitespace-trimmed match ({len(trim_hits)} candidates within +/-5 lines)"
+
+    if s < 1 or e < s or e > n:
+        return None, None, f"range {s}-{e} out of bounds (1..{n}) and no unambiguous match within +/-5 lines"
+    return None, None, "no exact or unambiguous +/-5-line trimmed match"
+
+
 async def line_edit(
     root: Path,
     path: str,
@@ -256,12 +311,21 @@ async def line_edit(
         replacement = str(h["replacement"])
         if _has_placeholder(replacement):
             return ToolResult(ok=False, error=f"PLACEHOLDER_REJECTED in hunk {idx}", exit_code=1)
-        if s < 1 or e < s or e > len(orig_lines):
-            return ToolResult(ok=False, error=f"Hunk {idx} range {s}-{e} out of bounds (1..{len(orig_lines)}).", exit_code=1)
-        actual_block = "\n".join(orig_lines[s - 1 : e])
-        if actual_block != target_block:
-            return ToolResult(ok=False, error=f"ANCHOR_MISMATCH in hunk {idx} at lines {s}-{e}.", exit_code=1)
-        validated.append({"start": s, "end": e, "rep_lines": replacement.splitlines()})
+        rs, re_line, fail_reason = _resolve_hunk_span(orig_lines, s, e, target_block)
+        if rs is None or re_line is None:
+            lo_act = max(1, min(s, len(orig_lines))) - 1
+            hi_act = min(len(orig_lines), max(e, lo_act + max(1, len(target_block.splitlines()))))
+            actual_block = "\n".join(orig_lines[lo_act:hi_act])
+            return ToolResult(
+                ok=False,
+                error=(
+                    f"ANCHOR_MISMATCH in hunk {idx} at lines {s}-{e} ({fail_reason}). "
+                    f"attempted={repr(target_block[:200])}, actual_at_lines={repr(actual_block[:200])}. "
+                    "Re-read the file or include 1-2 extra context lines around target_block (without L<num>: prefixes)."
+                ),
+                exit_code=1,
+            )
+        validated.append({"start": rs, "end": re_line, "rep_lines": replacement.splitlines()})
 
     # Check overlaps sorted ascending first
     asc = sorted(validated, key=lambda x: (x["start"], x["end"]))
@@ -341,9 +405,38 @@ async def search_files(
                             duration_ms=round((time.perf_counter() - t0) * 1000.0, 3),
                         )
 
+    data: Dict[str, Any] = {"matches": matches}
+    if not matches:
+        cand_name = pattern.strip().lstrip("^").rstrip("$").replace("\\.", ".")
+        if cand_name and ("." in cand_name or "/" in cand_name) and not any(ch.isspace() for ch in cand_name):
+            norm_cand = cand_name.lstrip("./").lower()
+            matching_paths: List[str] = []
+            for cur_dir, dirnames, filenames in os.walk(base, followlinks=False):
+                dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_DIRS)
+                for fname in sorted(filenames):
+                    fpath = Path(cur_dir) / fname
+                    try:
+                        resolved = fpath.resolve()
+                        rel_str = str(resolved.relative_to(root_res))
+                    except (OSError, ValueError):
+                        continue
+                    rel_low = rel_str.lower()
+                    if Path(rel_str).name.lower() == norm_cand or rel_low == norm_cand or rel_low.endswith("/" + norm_cand):
+                        matching_paths.append(rel_str)
+                        if len(matching_paths) >= 10:
+                            break
+                if len(matching_paths) >= 10:
+                    break
+            if matching_paths:
+                data["matching_paths"] = matching_paths
+                data["hint"] = (
+                    f"No content matches for '{pattern}', but matching file path(s) exist: "
+                    f"{matching_paths}. Call read_file(path=...) directly."
+                )
+
     return ToolResult(
         ok=True,
-        data={"matches": matches},
+        data=data,
         truncated=truncated,
         duration_ms=round((time.perf_counter() - t0) * 1000.0, 3),
     )

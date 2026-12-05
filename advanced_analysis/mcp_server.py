@@ -404,7 +404,7 @@ class McpStdioServer:
                     "approval_details": pause.approval_details,
                     "message": (
                         "MCP callers cannot approve shell_approval pauses. Approve out-of-band using "
-                        f"`aa resume {pause_id} --approve` in a local terminal or via the `aa serve` Web UI."
+                        f"`aa resume {pause_id} --root {self.state.workspace_root} --approve` in a local terminal or via the `aa serve` Web UI."
                     ),
                 },
                 is_error=True,

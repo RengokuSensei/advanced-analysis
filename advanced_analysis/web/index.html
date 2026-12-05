@@ -374,6 +374,7 @@
     <section class="card hidden" id="shellApprovalCard">
       <h2>ShellGuard Approval Required</h2>
       <div class="kv-grid">
+        <span class="kv-k">Pause ID</span><span id="sgPauseId">-</span>
         <span class="kv-k">Command</span><span id="sgCommand"></span>
         <span class="kv-k">CWD</span><span id="sgCwd"></span>
         <span class="kv-k">Digest</span><span id="sgDigest"></span>
@@ -457,6 +458,7 @@
       const cbSubmitBtn = el("cbSubmitBtn");
 
       const shellApprovalCard = el("shellApprovalCard");
+      const sgPauseId = el("sgPauseId");
       const sgCommand = el("sgCommand");
       const sgCwd = el("sgCwd");
       const sgDigest = el("sgDigest");
@@ -555,16 +557,20 @@
         circuitBreakerCard.classList.add("hidden");
         shellApprovalCard.classList.add("hidden");
         resumeCancelledCard.classList.add("hidden");
-        if (!pause) return;
+        if (!pause) {
+          if (!activeRunId) runBtn.disabled = false;
+          return;
+        }
         const kind = pause.kind || "";
+        const pid = String(pause.pause_id || "");
         if (kind === "shell_approval") {
           const details = pause.approval_details || {};
+          sgPauseId.textContent = pid || "-";
           sgCommand.textContent = String(details.normalized_command || pause.prompt_to_user || "");
-          sgCwd.textContent = String(details.cwd || "");
+          sgCwd.textContent = String(details.cwd || "(workspace root)");
           sgDigest.textContent = details.digest ? ("sha256:" + String(details.digest)) : "-";
           shellApprovalCard.classList.remove("hidden");
         } else if (kind === "cancelled") {
-          const pid = String(pause.pause_id || "");
           const node = String(pause.resume_node || "Builder");
           resumeCancelledMeta.textContent =
             String(pause.prompt_to_user || ("Run cancelled at " + node + ".")) + " [checkpoint: " + pid + "]";
@@ -665,6 +671,9 @@
           const pauses = st.pauses || [];
           if (pauses.length > 0 && !activeRunId) {
             renderPendingPause(pauses[0]);
+            if (pauses[0].kind !== "cancelled") {
+              runBtn.disabled = true;
+            }
           }
           renderTransactions(st.transactions || []);
         } catch (_err) {
@@ -755,8 +764,14 @@
 
         if (rStatus) {
           runStatusBadge.textContent = "run: " + rStatus;
-          runStatusBadge.className = "badge " + (rStatus === "completed" ? "ok" : "err");
+          runStatusBadge.className = "badge " + (rStatus === "completed" ? "ok" : (rStatus === "paused" ? "warn" : "err"));
           runStatusBadge.classList.remove("hidden");
+        }
+        if (rStatus === "paused") {
+          verifyStatusBadge.classList.add("hidden");
+          showBanner(unverifiedBanner, "");
+          showBanner(overrunBanner, "");
+          return;
         }
         if (vStatus) {
           verifyStatusBadge.textContent = "verify: " + vStatus;
@@ -788,6 +803,11 @@
       function applyOutcomePreview(outcome) {
         if (!outcome || typeof outcome !== "object") return;
         applyOrthogonalBanners(outcome);
+        if (outcome.status === "paused") {
+          const pid = String((outcome.pause && outcome.pause.pause_id) || "");
+          stealthOutput.textContent = "Run paused awaiting human approval/clarification" + (pid ? " (" + pid + ")." : ".");
+          return;
+        }
         const lines = [];
         if (outcome.answer) lines.push(String(outcome.answer).trim());
         if (outcome.boundary_statement) lines.push("Boundary: " + String(outcome.boundary_statement));
@@ -882,8 +902,16 @@
                   finished = true;
                   nodePill.textContent = "Paused (HITL)";
                   appendTimelineRow("pause", "[pause] Waiting for human input.");
-                  renderPendingPause(payload.pause || null);
                   setActiveRun(null);
+                  renderPendingPause(payload.pause || null);
+                  runBtn.disabled = true;
+                  const pid = String((payload.pause && payload.pause.pause_id) || "");
+                  runStatusBadge.textContent = "run: paused";
+                  runStatusBadge.className = "badge warn";
+                  runStatusBadge.classList.remove("hidden");
+                  verifyStatusBadge.classList.add("hidden");
+                  showBanner(unverifiedBanner, "");
+                  stealthOutput.textContent = "Run paused awaiting human approval/clarification" + (pid ? " (" + pid + ")." : ".");
                   loadStatus("", runId);
                 } else if (frame.event === "abort") {
                   finished = true;
@@ -945,6 +973,11 @@
         showBanner(overrunBanner, "");
         runStatusBadge.classList.add("hidden");
         verifyStatusBadge.classList.add("hidden");
+        nodePill.textContent = "Node: -";
+        stepPill.textContent = "Event: -";
+        budgetPill.textContent = "Budget: -";
+        stealthOutput.textContent = "Running...";
+        receiptOutput.textContent = "Running...";
         try {
           const resp = await apiFetch("/api/run", {
             method: "POST",

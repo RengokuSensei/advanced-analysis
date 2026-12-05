@@ -231,6 +231,7 @@ async def run_shell(
                     "approval_token": issued,
                     "digest": decision.digest,
                     "normalized_command": decision.normalized_command,
+                    "cwd": str(cwd_res),
                     "requires_root": decision.requires_root,
                 },
                 retry_safe=True,

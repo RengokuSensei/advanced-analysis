@@ -354,6 +354,7 @@ class ServerState:
                     "event": "pause",
                     "status": "paused",
                     **ortho,
+                    "run_status": "paused",
                     "pause": pause,
                     "outcome": outcome,
                 },

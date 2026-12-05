@@ -28,7 +28,7 @@ DEFAULT_STAGE_A_BUDGETS: Dict[str, int] = {
 
 DEFAULT_TIER_BUDGETS: Dict[int, Dict[str, float]] = {
     0: {"max_llm_calls": 1, "max_wall_s": 90.0},
-    1: {"max_llm_calls": 6, "max_wall_s": 540.0},
+    1: {"max_llm_calls": 10, "max_wall_s": 420.0},
     2: {"max_llm_calls": 15, "max_wall_s": 900.0},
 }
 

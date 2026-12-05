@@ -73,6 +73,13 @@ PATH_HINT_RE = re.compile(
     r"|\b[A-Za-z0-9_.-]{2,}/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\b"
 )
 MEDIA_EXTS = frozenset({".mp4", ".mkv", ".mov", ".avi", ".webm", ".wav", ".mp3", ".m4a", ".flac", ".png", ".jpg", ".jpeg"})
+VALID_TARGET_EXTS = frozenset({
+    ".py", ".pyi", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx",
+    ".html", ".htm", ".css", ".scss", ".json", ".yaml", ".yml",
+    ".toml", ".md", ".txt", ".sh", ".bash", ".csv", ".tsv",
+    ".sql", ".xml", ".ini", ".cfg", ".conf", ".env",
+    ".go", ".rs", ".java", ".c", ".cpp", ".h", ".hpp",
+})
 ADVISORY_KEYWORDS_RE = re.compile(
     r"\b(?:plan|pacing|outline|storyboard|advise|advice|recommend|recommendation|"
     r"strategy|architecture|tradeoff|compare|contrast|brainstorm|rubric|editorial|narrative|"
@@ -88,6 +95,14 @@ MUTATION_OR_CODE_RE = re.compile(
 )
 MUTATION_VERB_RE = re.compile(
     r"\b(?:edit|fix|patch|write|create|refactor|rewrite|implement|modify|update|delete|rename|replace|add|remove)\b",
+    re.IGNORECASE,
+)
+CUTOFF_STUB_RE = re.compile(
+    r"^\s*Stopped Builder turn to reserve\b",
+    re.IGNORECASE,
+)
+BREAKER_STUB_RE = re.compile(
+    r"^\s*Stopped by duplicate-call breaker\b",
     re.IGNORECASE,
 )
 TOOL_JSON_LEAK_RE = re.compile(
@@ -140,7 +155,10 @@ def _extract_target_candidates(task_text: str, scout: Mapping[str, Any], root: P
             return
         if resolved.is_dir():
             return
-        if Path(rel).suffix.lower() in MEDIA_EXTS:
+        ext = Path(rel).suffix.lower()
+        if ext in MEDIA_EXTS:
+            return
+        if not resolved.is_file() and ext not in VALID_TARGET_EXTS:
             return
         if rel not in candidates:
             candidates.append(rel)
@@ -442,6 +460,7 @@ async def _run_tool_loop(
     images: Sequence[str] = (),
     reserve_calls: int = 0,
     enable_thinking: Optional[bool] = None,
+    temperature: float = 0.05,
     prior_records: Sequence[Dict[str, Any]] = (),
     pending_tool: Optional[Dict[str, Any]] = None,
     model_override: Optional[str] = None,
@@ -475,6 +494,7 @@ async def _run_tool_loop(
             "records": list(records),
             "touched_files": list(session.touched_files),
             "edited_baselines": dict(session.edited_baselines),
+            "behavioral_checks": list(session.behavioral_checks),
         })
         if tripped:
             breaker_tripped = True
@@ -539,7 +559,7 @@ async def _run_tool_loop(
                     msgs,
                     model=model_override,
                     tools=active_schemas,
-                    temperature=0.2,
+                    temperature=temperature,
                     enable_thinking=enable_thinking,
                 )
                 raw_content = resp.content
@@ -567,7 +587,7 @@ async def _run_tool_loop(
                     msgs,
                     model=model_override,
                     schema_description='{"tool": str, "args": dict} OR {"final": str}',
-                    temperature=0.2,
+                    temperature=temperature,
                     stage_b_max_tokens=384,
                 )
                 finish_reason = str(getattr(sb_resp, "finish_reason", "") or "")
@@ -666,6 +686,7 @@ async def _run_tool_loop(
             "records": list(records),
             "touched_files": list(session.touched_files),
             "edited_baselines": dict(session.edited_baselines),
+            "behavioral_checks": list(session.behavioral_checks),
         })
 
         if tripped:
@@ -736,15 +757,74 @@ class BuilderNode(Node):
 
     async def exec(self, prep_res: Dict[str, Any]) -> Dict[str, Any]:
         tier = prep_res["tier"]
-        max_steps = 6 if tier == 1 else self.config.max_tool_turns
+        max_steps = max(10, self.config.max_tool_turns) if tier == 1 else self.config.max_tool_turns
         reserve_calls = 1 if tier == 1 else (2 if tier >= 2 else 0)
         advisory_no_mutation = is_advisory_no_mutation_task(prep_res["task_text"], prep_res["scout"])
         if advisory_no_mutation:
+            assert self.runtime.adapter is not None
             sys_prompt = (
-                "You are Builder. This task is advisory/planning with no workspace files to modify. "
-                "Deliver the final structured plan or recommendation concisely right away "
-                'using JSON {"final": "..."} or plain text without probing workspace files.'
+                "You are Builder. This task is pure planning/advice with NO workspace files to read or modify. "
+                "Deliver the complete, concise plan or recommendation directly in your response right now."
             )
+            plan_note = ""
+            if prep_res["plan"].get("phi_spec"):
+                plan_note = f"\n\nPHI PLAN:\n{json.dumps(prep_res['plan']['phi_spec'], default=str)}"
+            if prep_res["plan"].get("boundary_statement"):
+                plan_note += f"\nBOUNDARY: {prep_res['plan']['boundary_statement']}"
+            adv_msgs = [
+                ChatMessage(role="system", content=sys_prompt),
+                ChatMessage(role="user", content=f"TASK:\n{prep_res['task_text']}{plan_note}"),
+            ]
+            await self.runtime.emit("Builder", "llm_call", detail="mode=advisory_single_shot")
+            async with self.runtime.llm_slot():
+                resp = await self.runtime.adapter.acomplete(
+                    adv_msgs,
+                    tools=[],
+                    temperature=0.1,
+                    enable_thinking=self.config.builder_enable_thinking,
+                )
+            tin_step = int(resp.usage.get("prompt_tokens", 0))
+            tout_step = int(resp.usage.get("completion_tokens", 0))
+            think_step = int(resp.usage.get("stage_a_completion_tokens", 0))
+            self.runtime.record_in_flight(
+                "Builder",
+                prompt_tokens=tin_step,
+                completion_tokens=tout_step,
+                llm_calls=1,
+                thinking_tokens=think_step,
+            )
+            await self.runtime.emit(
+                "Builder",
+                "llm_result",
+                detail="advisory_single_shot",
+                tokens_in=tin_step,
+                tokens_out=tout_step,
+            )
+            self.runtime.check_cancelled()
+            parsed = _parse_tool_or_final_from_text(resp.content)
+            final_text = str(parsed["final"]) if isinstance(parsed, dict) and "final" in parsed else resp.content
+            return {
+                "final_answer": final_text.strip(),
+                "records": [],
+                "breaker_tripped": False,
+                "reserved_stop": False,
+                "pause_info": None,
+                "_usage": {
+                    "prompt_tokens": tin_step,
+                    "completion_tokens": tout_step,
+                    "llm_calls": 1,
+                    "thinking_tokens": think_step,
+                    "stage_a_cap": int(self.config.stage_a_budgets.get("builder", 768)),
+                },
+                "per_file_diagnostics": {},
+                "behavioral_checks": [],
+                "mutation_expected": False,
+                "target_candidates": [],
+                "pre_target_hashes": {},
+                "post_target_hashes": {},
+                "untouched_targets": [],
+                "mutation_unchanged": False,
+            }
         else:
             tool_hint = (
                 "Invoke tools directly using native tool calling (do NOT emit raw tool JSON as plain text)."
@@ -777,6 +857,7 @@ class BuilderNode(Node):
             "records": list(prep_res["prior_records"]),
             "touched_files": list(self.session.touched_files),
             "edited_baselines": dict(self.session.edited_baselines),
+            "behavioral_checks": list(self.session.behavioral_checks),
         })
         probed_compact = {
             k: {
@@ -816,6 +897,7 @@ class BuilderNode(Node):
             tool_schemas=get_scoped_tool_schemas(include_media=has_media, exclude_search=advisory_no_mutation),
             reserve_calls=reserve_calls,
             enable_thinking=self.config.builder_enable_thinking,
+            temperature=0.05,
             prior_records=prep_res["prior_records"],
             pending_tool=prep_res["pending_tool"],
             model_override=vision_model,
@@ -844,7 +926,21 @@ class BuilderNode(Node):
         # Keep builder_tool_history isolated from BlindInspectorNode via key allow/deny
         touched = list(self.session.touched_files)
         artifact = exec_res["final_answer"] or f"Edited files: {touched}"
-        telemetry_summary = json.dumps(exec_res["per_file_diagnostics"], indent=2)
+        shell_execs = [
+            {
+                "command": (r.get("args") or {}).get("command") or " ".join((r.get("args") or {}).get("argv") or []),
+                "summary": r.get("compact", ""),
+                "result": r.get("full", "")[:600],
+            }
+            for r in (exec_res.get("records") or ())
+            if isinstance(r, dict) and r.get("tool") == "run_shell"
+        ]
+        telemetry_payload: Dict[str, Any] = {"per_file_diagnostics": exec_res["per_file_diagnostics"]}
+        if exec_res.get("behavioral_checks"):
+            telemetry_payload["behavioral_checks"] = exec_res["behavioral_checks"]
+        if shell_execs:
+            telemetry_payload["shell_executions"] = shell_execs
+        telemetry_summary = json.dumps(telemetry_payload, indent=2)
         plan_phi = prep_res.get("plan", {}).get("phi_spec", {})
         gates = [g.get("name", "") for g in plan_phi.get("kill_gates", [])] if isinstance(plan_phi, dict) else []
         await commit({
@@ -992,11 +1088,16 @@ class BlindInspectorNode(InspectorNode):
         defects = list(audit.get("defects") or [])
         passed = bool(audit.get("passed", True))
 
-        # Class-1 deterministic diagnostic & mutation enforcement: never rubber-stamp broken or untouched targets
-        leaked_tool = detect_malformed_tool_json(prep_res.get("artifact", ""))
+        # Class-1 deterministic diagnostic & mutation enforcement: never rubber-stamp broken, stubbed, or untouched targets
+        artifact_txt = str(prep_res.get("artifact", ""))
+        leaked_tool = detect_malformed_tool_json(artifact_txt)
         if leaked_tool:
             passed = False
             defects.append(f"Unexecuted tool-call JSON leaked into final output ({leaked_tool}).")
+
+        if CUTOFF_STUB_RE.match(artifact_txt) and not (behav_passed or diag_clean):
+            passed = False
+            defects.append("Builder stopped at budget/loop cutoff stub without delivering a verified answer.")
 
         if prep_res.get("mutation_expected") and prep_res.get("mutation_unchanged"):
             passed = False
@@ -1371,6 +1472,7 @@ async def _run_budgeted_flow(
                 tokens_out=f_out,
                 thinking_tokens=f_think,
             )
+            flow.runtime.in_flight_usage.pop(current.name, None)
             partial = flow.runtime.partial_node_state.get(current.name)
             if partial and current.name == "Builder":
                 await store.commit(
@@ -1379,6 +1481,7 @@ async def _run_budgeted_flow(
                         "builder_tool_history": list(partial.get("records", ())),
                         "touched_files": list(partial.get("touched_files", session.touched_files)),
                         "edited_baselines": dict(partial.get("edited_baselines", session.edited_baselines)),
+                        "behavioral_checks": list(partial.get("behavioral_checks", session.behavioral_checks)),
                         "mutation_expected": bool(partial.get("mutation_expected", False)),
                         "target_candidates": list(partial.get("target_candidates", ())),
                         "pre_target_hashes": dict(partial.get("pre_target_hashes", {})),
@@ -1436,6 +1539,7 @@ async def _run_budgeted_flow(
                 tokens_out=f_out,
                 thinking_tokens=f_think,
             )
+            flow.runtime.in_flight_usage.pop(current.name, None)
             elapsed_at_kill = tracker.processing_s()
             await flow.runtime.emit(
                 current.name,
@@ -1476,6 +1580,7 @@ async def _run_budgeted_flow(
             thinking_tokens=think_tok,
             stage_a_cap=stage_cap,
         )
+        flow.runtime.in_flight_usage.pop(current.name, None)
         await store.commit("budget", {**tracker.state_dict(), "completed_nodes": completed})
         if last_action == "paused":
             await flow.runtime.emit(current.name, "pause", detail="checkpointed for HITL", tokens_in=t_in, tokens_out=t_out)
@@ -1526,7 +1631,7 @@ def _extract_final_outcome(
         )
         return {
             "status": "paused",
-            "run_status": "completed",
+            "run_status": "paused",
             "verification_status": "unverified",
             "budget_soft_overrun_s": 0.0,
             "skipped_nodes": [],
@@ -1611,6 +1716,13 @@ def _extract_final_outcome(
         if mut_msg not in defects_list:
             defects_list.append(mut_msg)
 
+    cutoff_stub_leak = bool(CUTOFF_STUB_RE.match(answer)) and not (behav_ok is True or (bool(per_file) and new_errs == 0))
+    breaker_unverified = bool(BREAKER_STUB_RE.match(answer)) and not (behav_ok is True or (bool(per_file) and new_errs == 0))
+    if cutoff_stub_leak:
+        stub_msg = "Builder stopped at budget/loop cutoff stub without delivering a verified answer."
+        if stub_msg not in defects_list:
+            defects_list.append(stub_msg)
+
     proc_s = float(budget_out.get("processing_s", 0.0))
     max_wall_s = float(budget_out.get("max_wall_s", 0.0))
     budget_soft_overrun_s = round(max(0.0, proc_s - max_wall_s), 3) if max_wall_s > 0 else 0.0
@@ -1620,7 +1732,7 @@ def _extract_final_outcome(
         verification_status = "unverified"
     elif int(gate.get("tier", 1)) == 0:
         verification_status = "unverified"
-    elif leaked_tool_final or mut_unchanged_now:
+    elif leaked_tool_final or mut_unchanged_now or cutoff_stub_leak or breaker_unverified:
         verification_status = "unverified"
     elif (
         insp
@@ -1765,6 +1877,7 @@ async def resume_task(
     bldr_ns = store.view().namespace("builder")
     session.touched_files = list(bldr_ns.get("touched_files", ()))
     session.edited_baselines = dict(bldr_ns.get("edited_baselines", {}))
+    session.behavioral_checks = list(bldr_ns.get("behavioral_checks", ()))
     if approve and pause.approval_details.get("digest"):
         session.approved_digests.add(str(pause.approval_details["digest"]))
 

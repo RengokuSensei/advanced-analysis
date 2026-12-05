@@ -10,12 +10,13 @@ from typing import Any, Dict, List, Optional, Tuple
 from advanced_analysis.safety.audit import AuditStore
 from advanced_analysis.safety.shellguard import ApprovalTokenStore, ShellGuard
 from advanced_analysis.tools.base import ToolResult
-from advanced_analysis.tools.diagnostics import diagnostics
+from advanced_analysis.tools.diagnostics import _baseline_path, diagnostics
 from advanced_analysis.tools.env_probe import EnvProbe
 from advanced_analysis.tools.fs_tools import (
     ReadTracker,
     line_edit,
     read_file,
+    resolve_in_workspace,
     search_files,
     write_file,
 )
@@ -27,7 +28,7 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "read_file",
-            "description": "Read lines from a workspace file (required before write/edit).",
+            "description": "Read lines from a workspace file prefixed with 'L<num>: ' (required before write/edit).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -43,7 +44,10 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "line_edit",
-            "description": "Apply exact line-range hunks to a file already read.",
+            "description": (
+                "Apply exact line-range hunks to a file already read. "
+                "NEVER include 'L<num>: ' prefixes from read_file in target_block or replacement."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -257,7 +261,12 @@ def compact_tool_summary(tool_name: str, res: ToolResult) -> str:
         if "path" in res.data:
             summary = str(res.data["path"])
         elif "matches" in res.data:
-            summary = f"{len(res.data['matches'])} match(es)"
+            n_m = len(res.data["matches"])
+            m_paths = res.data.get("matching_paths")
+            if n_m == 0 and m_paths:
+                summary = f"0 content matches; paths={m_paths[:3]}"
+            else:
+                summary = f"{n_m} match(es)"
         elif "exit_code" in res.data or "stdout" in res.data:
             summary = str(res.data.get("stdout", ""))[:80].replace("\n", " ")
         elif "total_diagnostics" in res.data:
@@ -406,8 +415,29 @@ async def execute_tool(
 
     if tool_name == "diagnostics":
         path_arg = str(args.get("path", ""))
-        bid = args.get("baseline_id") or session.edited_baselines.get(path_arg)
+        norm_rel = path_arg
+        try:
+            norm_rel = str(resolve_in_workspace(session.root, path_arg).relative_to(session.root))
+        except Exception:
+            pass
+        raw_bid = str(args.get("baseline_id") or "").strip()
+        fallback_note = ""
+        if raw_bid and _baseline_path(session.root, raw_bid).is_file():
+            bid: Optional[str] = raw_bid
+        else:
+            rec_bid = session.edited_baselines.get(norm_rel) or session.edited_baselines.get(path_arg)
+            if rec_bid and _baseline_path(session.root, rec_bid).is_file():
+                bid = rec_bid
+            else:
+                bid = None
+            if raw_bid:
+                fallback_note = (
+                    f"Unrecognized baseline_id '{raw_bid}' ignored; "
+                    f"fell back to {bid or 'current diagnostics without baseline'}."
+                )
         res = await diagnostics(session.root, path_arg, baseline_id=bid)
+        if fallback_note and isinstance(res.data, dict):
+            res.data["baseline_note"] = fallback_note
         return res, False
 
     if tool_name == "media_probe":
