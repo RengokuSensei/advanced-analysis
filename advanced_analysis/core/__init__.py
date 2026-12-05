@@ -19,7 +19,7 @@ from advanced_analysis.core.flow import (
 from advanced_analysis.core.lockfile import WorkspaceDaemonLock, WorkspaceLockError, is_pid_alive
 from advanced_analysis.core.messages import AgentParticipant, Msg, MsgHub, build_fresh_inspector_messages
 from advanced_analysis.core.node import InspectorNode, Node, ScopedCommit
-from advanced_analysis.core.store import REQUIRED_TRACE_KEYS, ContextView, SharedStore, hash_payload
+from advanced_analysis.core.store import REQUIRED_TRACE_KEYS, ContextView, SharedStore, hash_payload, unfreeze_readonly
 from advanced_analysis.core.termination import (
     ActionTermination,
     KillGatePassedTermination,
@@ -58,4 +58,5 @@ __all__ = [
     "is_pid_alive",
     "make_event",
     "run_parallel_branches",
+    "unfreeze_readonly",
 ]

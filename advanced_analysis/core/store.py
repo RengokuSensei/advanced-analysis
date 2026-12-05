@@ -27,6 +27,15 @@ def _freeze_readonly(value: Any) -> Any:
     return value
 
 
+def unfreeze_readonly(value: Any) -> Any:
+    """Recursively convert MappingProxyType/tuple/frozenset into plain JSON-safe dict/list."""
+    if isinstance(value, Mapping):
+        return {str(k): unfreeze_readonly(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [unfreeze_readonly(v) for v in value]
+    return value
+
+
 class ContextView(Mapping[str, Any]):
     """Zero-copy read-only, namespace/key-filtered projection of SharedStore."""
 
@@ -119,8 +128,9 @@ class SharedStore:
         return tuple(_freeze_readonly(e) for e in self._trace)
 
     def state_dict(self) -> Dict[str, Any]:
-        return copy.deepcopy({"namespaces": self._namespaces, "trace": self._trace})
+        return copy.deepcopy(unfreeze_readonly({"namespaces": self._namespaces, "trace": self._trace}))
 
     def load_state_dict(self, state: Dict[str, Any]) -> None:
-        self._namespaces = copy.deepcopy(state.get("namespaces", {}))
-        self._trace = copy.deepcopy(state.get("trace", []))
+        clean = unfreeze_readonly(state)
+        self._namespaces = copy.deepcopy(clean.get("namespaces", {}))
+        self._trace = copy.deepcopy(clean.get("trace", []))

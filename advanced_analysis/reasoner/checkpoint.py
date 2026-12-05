@@ -11,6 +11,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from advanced_analysis.core.store import unfreeze_readonly
 from advanced_analysis.safety.audit import sha256_file
 
 
@@ -32,21 +33,22 @@ class PauseRequest:
     resolved: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
+        return unfreeze_readonly(asdict(self))
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "PauseRequest":
+        clean = unfreeze_readonly(data)
         return cls(
-            pause_id=str(data["pause_id"]),
-            kind=str(data["kind"]),
-            prompt_to_user=str(data["prompt_to_user"]),
-            approval_token_id=str(data.get("approval_token_id", "")),
-            resume_node=str(data["resume_node"]),
-            file_hashes=dict(data.get("file_hashes", {})),
-            state_dict=dict(data.get("state_dict", {})),
-            approval_details=dict(data.get("approval_details", {})),
-            created_at=float(data.get("created_at", 0.0)),
-            resolved=bool(data.get("resolved", False)),
+            pause_id=str(clean["pause_id"]),
+            kind=str(clean["kind"]),
+            prompt_to_user=str(clean["prompt_to_user"]),
+            approval_token_id=str(clean.get("approval_token_id", "")),
+            resume_node=str(clean["resume_node"]),
+            file_hashes=dict(clean.get("file_hashes", {})),
+            state_dict=dict(clean.get("state_dict", {})),
+            approval_details=dict(clean.get("approval_details", {})),
+            created_at=float(clean.get("created_at", 0.0)),
+            resolved=bool(clean.get("resolved", False)),
         )
 
 
@@ -77,7 +79,7 @@ def save_pause(root: Path, pause: PauseRequest) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
     try:
-        tmp.write_text(json.dumps(pause.to_dict(), indent=2), encoding="utf-8")
+        tmp.write_text(json.dumps(unfreeze_readonly(pause.to_dict()), indent=2), encoding="utf-8")
         os.replace(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)

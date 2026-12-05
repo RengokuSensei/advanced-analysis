@@ -25,7 +25,7 @@ from advanced_analysis.core import (
     RuntimeContext,
     SharedStore,
 )
-from advanced_analysis.core.store import ContextView
+from advanced_analysis.core.store import ContextView, unfreeze_readonly
 from advanced_analysis.llm.adapter import (
     ChatMessage,
     ModelAdapter,
@@ -105,6 +105,15 @@ BREAKER_STUB_RE = re.compile(
     r"^\s*Stopped by duplicate-call breaker\b",
     re.IGNORECASE,
 )
+TEST_REQUEST_RE = re.compile(
+    r"\b(?:pytest|unittest|run\s+(?:the\s+|all\s+)?tests?|test_[A-Za-z0-9_]+\.py|[A-Za-z0-9_]+_test\.py)\b",
+    re.IGNORECASE,
+)
+RUN_ONLY_PREFIX_RE = re.compile(
+    r"\b(?:pytest|unittest|python3?(?:\s+-m\s+unittest)?|run|running|execute|executing|against)\s+"
+    r"(?:(?:-[A-Za-z0-9]+\s+|[A-Za-z0-9_./-]+\s+)*)$",
+    re.IGNORECASE,
+)
 TOOL_JSON_LEAK_RE = re.compile(
     r'(?:^\s*(?:```(?:json)?\s*)?\{\s*"tool"\s*:|^\s*<tool_call>|'
     r'"tool"\s*:\s*"(?:read_file|line_edit|write_file|search_files|run_shell|diagnostics|media_probe|extract_contact_sheet)")',
@@ -141,26 +150,31 @@ def detect_malformed_tool_json(raw_content: str, *, finish_reason: str = "") -> 
     return None
 
 
+def _is_valid_target_path(raw_path: str, root_res: Path) -> Optional[str]:
+    if not raw_path:
+        return None
+    try:
+        resolved = (root_res / raw_path).resolve()
+        rel = str(resolved.relative_to(root_res))
+    except (ValueError, OSError):
+        return None
+    if resolved.is_dir():
+        return None
+    ext = Path(rel).suffix.lower()
+    if ext in MEDIA_EXTS:
+        return None
+    if not resolved.is_file() and ext not in VALID_TARGET_EXTS:
+        return None
+    return rel
+
+
 def _extract_target_candidates(task_text: str, scout: Mapping[str, Any], root: Path) -> List[str]:
     root_res = root.resolve()
     candidates: List[str] = []
 
     def _add(raw_path: str) -> None:
-        if not raw_path:
-            return
-        try:
-            resolved = (root_res / raw_path).resolve()
-            rel = str(resolved.relative_to(root_res))
-        except (ValueError, OSError):
-            return
-        if resolved.is_dir():
-            return
-        ext = Path(rel).suffix.lower()
-        if ext in MEDIA_EXTS:
-            return
-        if not resolved.is_file() and ext not in VALID_TARGET_EXTS:
-            return
-        if rel not in candidates:
+        rel = _is_valid_target_path(raw_path, root_res)
+        if rel and rel not in candidates:
             candidates.append(rel)
 
     for rel in dict(scout.get("probed_files", {})).keys():
@@ -168,6 +182,42 @@ def _extract_target_candidates(task_text: str, scout: Mapping[str, Any], root: P
     for m in FILE_HINT_RE.finditer(task_text):
         _add(m.group(1))
     return candidates
+
+
+def _extract_explicit_mutation_targets(task_text: str, root: Path) -> List[str]:
+    """Return explicitly named task targets that are NOT solely run-only test commands."""
+    root_res = root.resolve()
+    occurrences: Dict[str, List[bool]] = {}
+    for m in FILE_HINT_RE.finditer(task_text):
+        rel = _is_valid_target_path(m.group(1), root_res)
+        if not rel:
+            continue
+        clause_start = max(
+            task_text.rfind(",", 0, m.start()),
+            task_text.rfind(";", 0, m.start()),
+            task_text.rfind("\n", 0, m.start()),
+        ) + 1
+        prefix = task_text[max(clause_start, m.start() - 72) : m.start()]
+        run_only = bool(RUN_ONLY_PREFIX_RE.search(prefix))
+        occurrences.setdefault(rel, []).append(run_only)
+
+    return [rel for rel, flags in occurrences.items() if any(not ro for ro in flags)]
+
+
+def _workspace_has_test_files(root: Path, scout: Optional[Mapping[str, Any]] = None) -> bool:
+    """Return True if workspace contains Python test files (test_*.py / *_test.py)."""
+    if isinstance(scout, Mapping):
+        for rel in scout.get("workspace_files") or ():
+            name = Path(str(rel)).name
+            if (name.startswith("test_") or name.endswith("_test.py")) and name.endswith(".py"):
+                return True
+    root_res = root.resolve()
+    for _cur, dirnames, filenames in os.walk(root_res, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_DIRS)
+        for fname in filenames:
+            if (fname.startswith("test_") or fname.endswith("_test.py")) and fname.endswith(".py"):
+                return True
+    return False
 
 
 def _hash_rel_paths(root: Path, rel_paths: Sequence[str]) -> Dict[str, str]:
@@ -185,9 +235,16 @@ def _evaluate_mutation_targets(
     mutation_expected: bool,
     target_candidates: Sequence[str],
     pre_hashes: Mapping[str, str],
+    explicit_targets: Sequence[str] = (),
 ) -> Tuple[Dict[str, str], List[str], bool]:
-    post_hashes = _hash_rel_paths(root, target_candidates)
-    if not mutation_expected or not target_candidates:
+    all_paths = list(dict.fromkeys(list(target_candidates) + list(explicit_targets)))
+    post_hashes = _hash_rel_paths(root, all_paths)
+    if not mutation_expected or not all_paths:
+        return post_hashes, [], False
+    if explicit_targets:
+        untouched = [rel for rel in explicit_targets if pre_hashes.get(rel, "") == post_hashes.get(rel, "")]
+        if untouched:
+            return post_hashes, untouched, True
         return post_hashes, [], False
     changed = [rel for rel in target_candidates if pre_hashes.get(rel, "") != post_hashes.get(rel, "")]
     if changed:
@@ -716,13 +773,7 @@ async def _collect_per_file_diagnostics(session: ToolSession) -> Dict[str, Any]:
     return per_file
 
 
-def _unfreeze(value: Any) -> Any:
-    """Convert ContextView MappingProxyType / tuple containers into mutable JSON-safe dict/list."""
-    if isinstance(value, Mapping):
-        return {k: _unfreeze(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_unfreeze(v) for v in value]
-    return value
+_unfreeze = unfreeze_readonly
 
 
 class BuilderNode(Node):
@@ -753,6 +804,7 @@ class BuilderNode(Node):
             "pending_tool": pending_tool if isinstance(pending_tool, dict) else None,
             "prior_pre_hashes": _unfreeze(bldr_ns.get("pre_target_hashes") or {}),
             "prior_targets": _unfreeze(bldr_ns.get("target_candidates") or []),
+            "prior_explicit_targets": _unfreeze(bldr_ns.get("explicit_targets") or []),
         }
 
     async def exec(self, prep_res: Dict[str, Any]) -> Dict[str, Any]:
@@ -760,6 +812,10 @@ class BuilderNode(Node):
         max_steps = max(10, self.config.max_tool_turns) if tier == 1 else self.config.max_tool_turns
         reserve_calls = 1 if tier == 1 else (2 if tier >= 2 else 0)
         advisory_no_mutation = is_advisory_no_mutation_task(prep_res["task_text"], prep_res["scout"])
+        tests_required = (not advisory_no_mutation) and (
+            _workspace_has_test_files(self.session.root, prep_res["scout"])
+            or bool(TEST_REQUEST_RE.search(prep_res["task_text"]))
+        )
         if advisory_no_mutation:
             assert self.runtime.adapter is not None
             sys_prompt = (
@@ -818,8 +874,11 @@ class BuilderNode(Node):
                 },
                 "per_file_diagnostics": {},
                 "behavioral_checks": [],
+                "advisory_no_mutation": True,
+                "tests_required": False,
                 "mutation_expected": False,
                 "target_candidates": [],
+                "explicit_targets": [],
                 "pre_target_hashes": {},
                 "post_target_hashes": {},
                 "untouched_targets": [],
@@ -837,10 +896,17 @@ class BuilderNode(Node):
                 "do NOT call read_file on probed_files — edit them directly on Step 1 using write_file or line_edit. "
                 f"Once your edit and verification succeed, stop and summarize concisely. {tool_hint}"
             )
+        explicit_targets = list(
+            prep_res.get("prior_explicit_targets")
+            or _extract_explicit_mutation_targets(prep_res["task_text"], self.session.root)
+        )
         target_candidates = list(
             prep_res.get("prior_targets")
             or _extract_target_candidates(prep_res["task_text"], prep_res["scout"], self.session.root)
         )
+        for rel in explicit_targets:
+            if rel not in target_candidates:
+                target_candidates.append(rel)
         mutation_expected = (
             (not advisory_no_mutation)
             and bool(target_candidates)
@@ -853,7 +919,10 @@ class BuilderNode(Node):
         self.runtime.partial_node_state.setdefault("Builder", {}).update({
             "mutation_expected": mutation_expected,
             "target_candidates": list(target_candidates),
+            "explicit_targets": list(explicit_targets),
             "pre_target_hashes": dict(pre_target_hashes),
+            "advisory_no_mutation": advisory_no_mutation,
+            "tests_required": tests_required,
             "records": list(prep_res["prior_records"]),
             "touched_files": list(self.session.touched_files),
             "edited_baselines": dict(self.session.edited_baselines),
@@ -909,13 +978,17 @@ class BuilderNode(Node):
             mutation_expected=mutation_expected,
             target_candidates=target_candidates,
             pre_hashes=pre_target_hashes,
+            explicit_targets=explicit_targets,
         )
         return {
             **loop_res,
             "per_file_diagnostics": per_file_diags,
-            "behavioral_checks": list(self.session.behavioral_checks),
+            "behavioral_checks": _unfreeze(self.session.behavioral_checks),
+            "advisory_no_mutation": advisory_no_mutation,
+            "tests_required": tests_required,
             "mutation_expected": mutation_expected,
             "target_candidates": target_candidates,
+            "explicit_targets": explicit_targets,
             "pre_target_hashes": pre_target_hashes,
             "post_target_hashes": post_hashes,
             "untouched_targets": untouched_targets,
@@ -935,26 +1008,29 @@ class BuilderNode(Node):
             for r in (exec_res.get("records") or ())
             if isinstance(r, dict) and r.get("tool") == "run_shell"
         ]
-        telemetry_payload: Dict[str, Any] = {"per_file_diagnostics": exec_res["per_file_diagnostics"]}
+        telemetry_payload: Dict[str, Any] = _unfreeze({"per_file_diagnostics": exec_res["per_file_diagnostics"]})
         if exec_res.get("behavioral_checks"):
-            telemetry_payload["behavioral_checks"] = exec_res["behavioral_checks"]
+            telemetry_payload["behavioral_checks"] = _unfreeze(exec_res["behavioral_checks"])
         if shell_execs:
-            telemetry_payload["shell_executions"] = shell_execs
+            telemetry_payload["shell_executions"] = _unfreeze(shell_execs)
         telemetry_summary = json.dumps(telemetry_payload, indent=2)
         plan_phi = prep_res.get("plan", {}).get("phi_spec", {})
         gates = [g.get("name", "") for g in plan_phi.get("kill_gates", [])] if isinstance(plan_phi, dict) else []
-        await commit({
+        await commit(_unfreeze({
             "requirements": prep_res["task_text"],
             "kill_gates": gates or ["Zero new syntax/diagnostic errors on touched files"],
             "artifact": artifact,
             "telemetry": telemetry_summary,
             "per_file_diagnostics": exec_res["per_file_diagnostics"],
             "behavioral_checks": exec_res["behavioral_checks"],
+            "advisory_no_mutation": exec_res.get("advisory_no_mutation", False),
+            "tests_required": exec_res.get("tests_required", False),
             "tier": prep_res["tier"],
             "touched_files": touched,
             "edited_baselines": dict(self.session.edited_baselines),
             "mutation_expected": exec_res["mutation_expected"],
             "target_candidates": exec_res["target_candidates"],
+            "explicit_targets": exec_res.get("explicit_targets", []),
             "pre_target_hashes": exec_res["pre_target_hashes"],
             "post_target_hashes": exec_res["post_target_hashes"],
             "untouched_targets": exec_res["untouched_targets"],
@@ -963,7 +1039,7 @@ class BuilderNode(Node):
             "breaker_tripped": exec_res["breaker_tripped"],
             "pause_info": exec_res["pause_info"],
             "_usage": exec_res["_usage"],
-        })
+        }))
         if exec_res["pause_info"]:
             return "paused"
         return "inspect"
@@ -981,7 +1057,8 @@ class BlindInspectorNode(InspectorNode):
             allowed_keys={
                 "requirements", "kill_gates", "artifact", "telemetry",
                 "per_file_diagnostics", "behavioral_checks", "tier", "plan",
-                "mutation_expected", "untouched_targets", "mutation_unchanged", "target_candidates",
+                "mutation_expected", "untouched_targets", "mutation_unchanged",
+                "target_candidates", "explicit_targets", "tests_required", "advisory_no_mutation",
             },
             denied_keys={"builder_thinking", "builder_history", "builder_tool_history"},
         )
@@ -990,16 +1067,19 @@ class BlindInspectorNode(InspectorNode):
 
     async def prep(self, view: ContextView) -> Dict[str, Any]:
         msgs = self.build_messages(view)
-        mat = view.materialize()
+        mat = _unfreeze(view.materialize())
         ref_ns = _unfreeze(view.namespace("refiner"))
         bldr_ns = _unfreeze(view.namespace("builder"))
         active_ns = ref_ns if ref_ns else bldr_ns
         return {
             "messages": [{"role": m.role, "content": m.content} for m in msgs],
+            "requirements": str(bldr_ns.get("requirements") or mat.get("requirements") or ""),
             "per_file_diagnostics": active_ns.get("per_file_diagnostics") or mat.get("per_file_diagnostics", {}),
-            "behavioral_checks": mat.get("behavioral_checks", []),
+            "behavioral_checks": list(active_ns.get("behavioral_checks") or mat.get("behavioral_checks") or []),
             "tier": int(mat.get("tier", 1)),
             "artifact": str(active_ns.get("final_answer") or active_ns.get("artifact") or mat.get("artifact", "")),
+            "advisory_no_mutation": bool(bldr_ns.get("advisory_no_mutation", mat.get("advisory_no_mutation", False))),
+            "tests_required": bool(bldr_ns.get("tests_required", mat.get("tests_required", False))),
             "mutation_expected": bool(bldr_ns.get("mutation_expected", mat.get("mutation_expected", False))),
             "mutation_unchanged": bool(active_ns.get("mutation_unchanged", mat.get("mutation_unchanged", False))),
             "untouched_targets": list(active_ns.get("untouched_targets") or mat.get("untouched_targets") or []),
@@ -1104,6 +1184,25 @@ class BlindInspectorNode(InspectorNode):
             targets_str = ", ".join(prep_res.get("untouched_targets") or ["workspace"])
             defects.append(f"Expected file mutation left target file(s) unchanged: {targets_str}")
 
+        tests_required = bool(prep_res.get("tests_required", False))
+        advisory_mode = bool(prep_res.get("advisory_no_mutation", False))
+        tests_missing = (
+            (not advisory_mode)
+            and tests_required
+            and (not behav_passed)
+            and (
+                diag_clean
+                or bool(per_file)
+                or bool(prep_res.get("mutation_expected"))
+                or bool(TEST_REQUEST_RE.search(str(prep_res.get("requirements", ""))))
+            )
+        )
+        if tests_missing:
+            passed = False
+            msg_t = "Syntax checked only; workspace test suite was not executed"
+            if msg_t not in defects:
+                defects.append(msg_t)
+
         for rel, ddata in per_file.items():
             diff = ddata.get("diff") if isinstance(ddata, dict) else None
             if diff and diff.get("counts", {}).get("new", 0) > 0:
@@ -1177,6 +1276,7 @@ class RefinerNode(Node):
             "pre_new_errors": _count_new_errors(pre_diags),
             "mutation_expected": bool(bldr.get("mutation_expected", False)),
             "target_candidates": list(bldr.get("target_candidates") or []),
+            "explicit_targets": list(bldr.get("explicit_targets") or []),
             "pre_target_hashes": dict(bldr.get("pre_target_hashes") or {}),
         }
 
@@ -1220,6 +1320,7 @@ class RefinerNode(Node):
             mutation_expected=prep_res["mutation_expected"],
             target_candidates=prep_res["target_candidates"],
             pre_hashes=prep_res["pre_target_hashes"],
+            explicit_targets=prep_res.get("explicit_targets") or (),
         )
 
         class1_failed = any(
@@ -1239,6 +1340,7 @@ class RefinerNode(Node):
             "refiner_tx_id": refiner_tx_id,
             "regression_reverted": regression_reverted,
             "per_file_diagnostics": per_file_diags,
+            "behavioral_checks": _unfreeze(self.session.behavioral_checks),
             "class1_failed": class1_failed,
             "refine_pass": prep_res["refine_pass"],
             "untouched_targets": untouched_targets,
@@ -1260,17 +1362,18 @@ class RefinerNode(Node):
         leaked_tool = detect_malformed_tool_json(final_ans)
         if leaked_tool:
             unresolved.append(f"Unexecuted tool-call JSON leaked into final output ({leaked_tool}).")
-        await commit({
+        await commit(_unfreeze({
             "refine_pass": exec_res["refine_pass"],
             "refiner_tx_id": exec_res["refiner_tx_id"],
             "regression_reverted": exec_res["regression_reverted"],
             "final_answer": final_ans,
             "per_file_diagnostics": exec_res["per_file_diagnostics"],
+            "behavioral_checks": exec_res.get("behavioral_checks", []),
             "class1_failed": exec_res["class1_failed"],
             "untouched_targets": exec_res.get("untouched_targets", []),
             "mutation_unchanged": exec_res.get("mutation_unchanged", False),
             "unresolved_defects": unresolved if (exec_res["refine_pass"] >= 2 or exec_res["regression_reverted"] or exec_res.get("mutation_unchanged") or bool(leaked_tool)) else [],
-        })
+        }))
         if exec_res["regression_reverted"]:
             return "done"
         # Cap at 1 refinement pass; allow pass 2 ONLY if a Class-1 executable check still fails
@@ -1477,16 +1580,19 @@ async def _run_budgeted_flow(
             if partial and current.name == "Builder":
                 await store.commit(
                     "builder",
-                    {
+                    _unfreeze({
                         "builder_tool_history": list(partial.get("records", ())),
                         "touched_files": list(partial.get("touched_files", session.touched_files)),
                         "edited_baselines": dict(partial.get("edited_baselines", session.edited_baselines)),
                         "behavioral_checks": list(partial.get("behavioral_checks", session.behavioral_checks)),
+                        "advisory_no_mutation": bool(partial.get("advisory_no_mutation", False)),
+                        "tests_required": bool(partial.get("tests_required", False)),
                         "mutation_expected": bool(partial.get("mutation_expected", False)),
                         "target_candidates": list(partial.get("target_candidates", ())),
+                        "explicit_targets": list(partial.get("explicit_targets", ())),
                         "pre_target_hashes": dict(partial.get("pre_target_hashes", {})),
                         "interrupted": True,
-                    },
+                    }),
                 )
             elif partial and current.name == "Refiner":
                 await store.commit("refiner", {"builder_tool_history": list(partial.get("records", ())), "interrupted": True})
@@ -1703,12 +1809,14 @@ def _extract_final_outcome(
 
     mut_expected = bool(bldr.get("mutation_expected", False))
     target_cands = list(bldr.get("target_candidates") or [])
+    explicit_targets = list(bldr.get("explicit_targets") or [])
     pre_hashes = dict(bldr.get("pre_target_hashes") or {})
     _, untouched_now, mut_unchanged_now = _evaluate_mutation_targets(
         session.root,
         mutation_expected=mut_expected,
         target_candidates=target_cands,
         pre_hashes=pre_hashes,
+        explicit_targets=explicit_targets,
     )
     if mut_unchanged_now:
         targets_str = ", ".join(untouched_now or ["workspace"])
@@ -1716,8 +1824,29 @@ def _extract_final_outcome(
         if mut_msg not in defects_list:
             defects_list.append(mut_msg)
 
-    cutoff_stub_leak = bool(CUTOFF_STUB_RE.match(answer)) and not (behav_ok is True or (bool(per_file) and new_errs == 0))
-    breaker_unverified = bool(BREAKER_STUB_RE.match(answer)) and not (behav_ok is True or (bool(per_file) and new_errs == 0))
+    advisory_mode = bool(bldr.get("advisory_no_mutation", False))
+    tests_required = bool(
+        bldr.get("tests_required", False)
+        or _workspace_has_test_files(session.root, ns.get("scout"))
+        or bool(TEST_REQUEST_RE.search(str(task_ns.get("task_text", ""))))
+    )
+    tests_missing = (
+        (not advisory_mode)
+        and tests_required
+        and (behav_ok is not True)
+        and (
+            bool(per_file)
+            or mut_expected
+            or bool(TEST_REQUEST_RE.search(str(task_ns.get("task_text", ""))))
+        )
+    )
+    if tests_missing:
+        test_msg = "Syntax checked only; workspace test suite was not executed"
+        if test_msg not in defects_list:
+            defects_list.append(test_msg)
+
+    cutoff_stub_leak = bool(CUTOFF_STUB_RE.match(answer)) and not (behav_ok is True or (bool(per_file) and new_errs == 0 and not tests_missing))
+    breaker_unverified = bool(BREAKER_STUB_RE.match(answer)) and not (behav_ok is True or (bool(per_file) and new_errs == 0 and not tests_missing))
     if cutoff_stub_leak:
         stub_msg = "Builder stopped at budget/loop cutoff stub without delivering a verified answer."
         if stub_msg not in defects_list:
@@ -1732,7 +1861,7 @@ def _extract_final_outcome(
         verification_status = "unverified"
     elif int(gate.get("tier", 1)) == 0:
         verification_status = "unverified"
-    elif leaked_tool_final or mut_unchanged_now or cutoff_stub_leak or breaker_unverified:
+    elif leaked_tool_final or mut_unchanged_now or tests_missing or cutoff_stub_leak or breaker_unverified:
         verification_status = "unverified"
     elif (
         insp
@@ -1868,13 +1997,13 @@ async def resume_task(
     await store.commit("budget", budget_ns)
 
     if answer is not None:
-        task_ns = dict(store.view().namespace("task"))
+        task_ns = dict(_unfreeze(store.view().namespace("task")))
         task_ns["user_clarification"] = answer
         task_ns["task_text"] = f"{task_ns.get('task_text', '')}\n\nUSER CLARIFICATION: {answer}".strip()
         await store.commit("task", task_ns)
 
     session = ToolSession(root=root, profile=cfg.profile)
-    bldr_ns = store.view().namespace("builder")
+    bldr_ns = _unfreeze(store.view().namespace("builder"))
     session.touched_files = list(bldr_ns.get("touched_files", ()))
     session.edited_baselines = dict(bldr_ns.get("edited_baselines", {}))
     session.behavioral_checks = list(bldr_ns.get("behavioral_checks", ()))

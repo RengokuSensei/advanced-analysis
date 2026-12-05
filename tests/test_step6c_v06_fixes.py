@@ -342,3 +342,199 @@ class TestStep6CV06Fixes(unittest.TestCase):
             self.assertTrue(inspector_telemetry)
             self.assertIn("shell_executions", inspector_telemetry[0])
             self.assertIn("behavioral_checks", inspector_telemetry[0])
+
+    def test_syntax_only_fails_closed_when_workspace_test_suite_not_executed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "plainbuggy.py").write_text("def divide_sum(nums):\n    return sum(nums) / len(nums) - 1\n", encoding="utf-8")
+            (root / "test_plainbuggy.py").write_text(
+                "import unittest\nfrom plainbuggy import divide_sum\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_avg(self): self.assertEqual(divide_sum([2, 4, 6]), 4.0)\n",
+                encoding="utf-8",
+            )
+            b_step = {"n": 0}
+
+            def syntax_only_resp(msgs, kw):
+                sys_txt = msgs[0].content
+                if "Builder" in sys_txt:
+                    b_step["n"] += 1
+                    if b_step["n"] == 1:
+                        return ModelResponse(
+                            content=json.dumps(
+                                {
+                                    "tool": "write_file",
+                                    "args": {
+                                        "path": "plainbuggy.py",
+                                        "content": "def divide_sum(nums):\n    return (sum(nums) / len(nums)) - 1 if nums else 0.0\n",
+                                    },
+                                }
+                            )
+                        )
+                    return ModelResponse(content='{"final": "Edited plainbuggy.py."}')
+                if kw.get("response_format"):
+                    return ModelResponse(content=json.dumps({"passed": True, "defects": [], "missing_sensor": ""}))
+                return ModelResponse(content="ok")
+
+            cfg = EngineConfig(profile="flagship", backend=BackendConfig(supports_tools=False), enable_two_stage_json=False)
+            out = asyncio.run(
+                run_task(
+                    "Fix divide_sum in plainbuggy.py so empty lists return 0.0 and remove the stray - 1 bug, then verify by running python3 -m unittest test_plainbuggy.py.",
+                    root=root,
+                    adapter=MockModelAdapter(syntax_only_resp),
+                    config=cfg,
+                    tier_override=1,
+                )
+            )
+            self.assertEqual(out["status"], "completed")
+            self.assertEqual(out["verification_status"], "unverified")
+            self.assertNotEqual(out["verification_status"], "checks_passed")
+            self.assertTrue(any("Syntax checked only; workspace test suite was not executed" in d for d in out["defects"]))
+
+    def test_explicit_multi_file_targets_require_all_files_changed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "models.py").write_text("from dataclasses import dataclass\n@dataclass\nclass Order:\n    subtotal: float\n", encoding="utf-8")
+            (root / "service.py").write_text("from models import Order\ndef final_total(o: Order): return o.subtotal\n", encoding="utf-8")
+            (root / "test_service.py").write_text(
+                "import unittest\nfrom models import Order\nfrom service import final_total\n"
+                "class T(unittest.TestCase):\n    def test_ok(self): self.assertEqual(final_total(Order(100.0)), 100.0)\n",
+                encoding="utf-8",
+            )
+            b_step = {"n": 0}
+
+            def partial_resp(msgs, kw):
+                sys_txt = msgs[0].content
+                if "Builder" in sys_txt:
+                    b_step["n"] += 1
+                    if b_step["n"] == 1:
+                        return ModelResponse(
+                            content=json.dumps(
+                                {
+                                    "tool": "write_file",
+                                    "args": {
+                                        "path": "models.py",
+                                        "content": "from dataclasses import dataclass\n@dataclass\nclass Order:\n    subtotal: float\n    discount: float = 0.0\n",
+                                    },
+                                }
+                            )
+                        )
+                    if b_step["n"] == 2:
+                        return ModelResponse(
+                            content=json.dumps(
+                                {
+                                    "tool": "write_file",
+                                    "args": {
+                                        "path": "service.py",
+                                        "content": "from models import Order\ndef final_total(o: Order): return max(0.0, o.subtotal - o.discount)\n",
+                                    },
+                                }
+                            )
+                        )
+                    if b_step["n"] == 3:
+                        return ModelResponse(
+                            content=json.dumps({"tool": "run_shell", "args": {"command": "python3 -m unittest test_service.py"}})
+                        )
+                    return ModelResponse(content='{"final": "Updated models and service and ran tests."}')
+                if kw.get("response_format"):
+                    return ModelResponse(content=json.dumps({"passed": True, "defects": [], "missing_sensor": ""}))
+                return ModelResponse(content="ok")
+
+            cfg = EngineConfig(profile="flagship", backend=BackendConfig(supports_tools=False), enable_two_stage_json=False)
+            p1 = asyncio.run(
+                run_task(
+                    "Add discount: float = 0.0 in models.py, update final_total in service.py, update test_service.py to test discount, and run python3 -m unittest test_service.py.",
+                    root=root,
+                    adapter=MockModelAdapter(partial_resp),
+                    config=cfg,
+                    tier_override=1,
+                )
+            )
+            self.assertEqual(p1["status"], "paused")
+            out = asyncio.run(
+                resume_task(p1["pause"]["pause_id"], root=root, adapter=MockModelAdapter(partial_resp), config=cfg, approve=True)
+            )
+            self.assertEqual(out["status"], "completed")
+            self.assertEqual(out["verification_status"], "unverified")
+            self.assertTrue(any("test_service.py" in d for d in out["defects"]))
+
+            # Contrast: run-only unittest reference (not a requested mutation target) succeeds cleanly
+            (root / "plainbuggy.py").write_text("def divide_sum(nums): return sum(nums) / len(nums) - 1\n", encoding="utf-8")
+            (root / "test_plainbuggy.py").write_text(
+                "import unittest\nfrom plainbuggy import divide_sum\n"
+                "class TP(unittest.TestCase):\n    def test_ok(self): self.assertEqual(divide_sum([2, 4, 6]), 4.0)\n",
+                encoding="utf-8",
+            )
+            step2 = {"n": 0}
+
+            def one_target_resp(msgs, kw):
+                if "Builder" in msgs[0].content:
+                    step2["n"] += 1
+                    if step2["n"] == 1:
+                        return ModelResponse(
+                            content=json.dumps(
+                                {
+                                    "tool": "write_file",
+                                    "args": {"path": "plainbuggy.py", "content": "def divide_sum(nums): return sum(nums) / len(nums) if nums else 0.0\n"},
+                                }
+                            )
+                        )
+                    if step2["n"] == 2:
+                        return ModelResponse(
+                            content=json.dumps({"tool": "run_shell", "args": {"command": "python3 -m unittest test_plainbuggy.py"}})
+                        )
+                    return ModelResponse(content='{"final": "Fixed plainbuggy.py and verified tests pass."}')
+                if kw.get("response_format"):
+                    return ModelResponse(content=json.dumps({"passed": True, "defects": [], "missing_sensor": ""}))
+                return ModelResponse(content="ok")
+
+            p_one = asyncio.run(
+                run_task(
+                    "Fix divide_sum in plainbuggy.py, then verify by running python3 -m unittest test_plainbuggy.py.",
+                    root=root,
+                    adapter=MockModelAdapter(one_target_resp),
+                    config=cfg,
+                    tier_override=1,
+                )
+            )
+            self.assertEqual(p_one["status"], "paused")
+            res_one = asyncio.run(
+                resume_task(p_one["pause"]["pause_id"], root=root, adapter=MockModelAdapter(one_target_resp), config=cfg, approve=True)
+            )
+            self.assertEqual(res_one["verification_status"], "checks_passed")
+
+    def test_consecutive_shell_approval_resumes_never_raise_mappingproxy_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "t1.py").write_text(
+                "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertTrue(True)\n",
+                encoding="utf-8",
+            )
+            turn = {"n": 0}
+
+            def two_pause_resp(msgs, kw):
+                sys_txt = msgs[0].content
+                if "Builder" in sys_txt:
+                    turn["n"] += 1
+                    if turn["n"] == 1:
+                        return ModelResponse(content=json.dumps({"tool": "run_shell", "args": {"command": "python3 -m unittest t1.py"}}))
+                    if turn["n"] == 2:
+                        return ModelResponse(content=json.dumps({"tool": "run_shell", "args": {"command": "python3 -c 'print(42)'"}}))
+                    return ModelResponse(content='{"final": "Executed both shell checks cleanly."}')
+                if kw.get("response_format"):
+                    return ModelResponse(content=json.dumps({"passed": True, "defects": [], "missing_sensor": ""}))
+                return ModelResponse(content="Verified.")
+
+            cfg = EngineConfig(profile="flagship", backend=BackendConfig(supports_tools=False), enable_two_stage_json=False)
+            out1 = asyncio.run(run_task("Run python3 -m unittest t1.py and python3 -c 'print(42)'", root=root, adapter=MockModelAdapter(two_pause_resp), config=cfg, tier_override=1))
+            self.assertEqual(out1["status"], "paused")
+            pid1 = out1["pause"]["pause_id"]
+
+            out2 = asyncio.run(resume_task(pid1, root=root, adapter=MockModelAdapter(two_pause_resp), config=cfg, approve=True))
+            self.assertEqual(out2["status"], "paused")
+            pid2 = out2["pause"]["pause_id"]
+
+            out3 = asyncio.run(resume_task(pid2, root=root, adapter=MockModelAdapter(two_pause_resp), config=cfg, approve=True))
+            self.assertEqual(out3["status"], "completed")
+            self.assertEqual(out3["verification_status"], "checks_passed")
+            self.assertGreaterEqual(len(out3["budget"]["node_records"]), 3)
