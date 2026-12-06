@@ -14,6 +14,7 @@ from unittest.mock import patch
 from advanced_analysis.config import EngineConfig, PlatformInfo, safe_path_exists
 from advanced_analysis.core import CancelToken, lockfile
 from advanced_analysis.core.lockfile import WorkspaceDaemonLock, WorkspaceLockError
+from advanced_analysis.safety.audit import AuditStore
 from advanced_analysis.server import RunSession, ServerState, build_status_snapshot
 from advanced_analysis.tools.env_probe import EnvProbe
 from advanced_analysis.tools.shell_tool import scrub_env
@@ -116,6 +117,39 @@ class TestStep6DV061Termux(unittest.TestCase):
                 self.assertEqual(torn_errors, [])
                 self.assertEqual(final_snap["run"]["status"], "completed")
                 self.assertEqual(final_snap["detail"]["answer"], f"ok_{i}")
+
+    def test_audit_store_concurrent_manifest_writes_never_crash_list_transactions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "work.py"
+            target.write_text("v = 0\n", encoding="utf-8")
+            audit = AuditStore(root)
+            stop = threading.Event()
+            read_errors: list[str] = []
+
+            def _reader() -> None:
+                while not stop.is_set():
+                    try:
+                        txs = audit.list_transactions()
+                        for tx in txs:
+                            if not isinstance(tx, dict) or "tx_id" not in tx:
+                                read_errors.append(f"Corrupt tx payload: {tx!r}")
+                    except Exception as exc:
+                        read_errors.append(f"{type(exc).__name__}: {exc}")
+
+            t = threading.Thread(target=_reader)
+            t.start()
+            try:
+                for i in range(1, 80):
+                    tx_id = audit.new_tx_id("wr")
+                    audit.snapshot_before(tx_id, target, node="Builder")
+                    target.write_text(f"v = {i}\n", encoding="utf-8")
+                    audit.finalize_tx_file(tx_id, target, node="Builder")
+            finally:
+                stop.set()
+                t.join(timeout=2.0)
+
+            self.assertEqual(read_errors, [])
 
 
 if __name__ == "__main__":

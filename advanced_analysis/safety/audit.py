@@ -146,14 +146,32 @@ class AuditStore:
     def _save_manifest(self, tx_id: str, data: Dict[str, Any]) -> None:
         p = self._manifest_path(tx_id)
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        tmp = p.parent / f".{p.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+        try:
+            tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            os.replace(tmp, p)
+        finally:
+            tmp.unlink(missing_ok=True)
 
     def list_transactions(self) -> List[Dict[str, Any]]:
+        if not self.snapshots_dir.is_dir():
+            return []
         txs: List[Dict[str, Any]] = []
-        for d in self.snapshots_dir.iterdir():
-            mpath = d / "manifest.json"
-            if d.is_dir() and mpath.is_file():
-                txs.append(json.loads(mpath.read_text(encoding="utf-8")))
+        try:
+            entries = list(self.snapshots_dir.iterdir())
+        except OSError:
+            return []
+        for d in entries:
+            try:
+                if not d.is_dir():
+                    continue
+                mpath = d / "manifest.json"
+                if mpath.is_file():
+                    data = json.loads(mpath.read_text(encoding="utf-8"))
+                    if isinstance(data, dict):
+                        txs.append(data)
+            except (OSError, json.JSONDecodeError, ValueError):
+                continue
         txs.sort(key=lambda x: x.get("ts", 0), reverse=True)
         return txs
 
