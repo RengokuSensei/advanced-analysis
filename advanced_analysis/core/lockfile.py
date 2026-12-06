@@ -77,34 +77,35 @@ def _parse_lock_payload(raw: str) -> Tuple[Optional[int], str]:
 
 def _create_exclusive_file(target: Path, payload: bytes) -> None:
     """Atomically create *target* only if absent, writing *payload*."""
-    tmp = target.parent / f".daemon_lock.tmp.{os.getpid()}.{secrets.token_hex(4)}"
-    fd = os.open(str(tmp), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    try:
-        os.write(fd, payload)
-    finally:
-        os.close(fd)
+    if hasattr(os, "link"):
+        tmp = target.parent / f".daemon_lock.tmp.{os.getpid()}.{secrets.token_hex(4)}"
+        fd = os.open(str(tmp), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        try:
+            os.write(fd, payload)
+        finally:
+            os.close(fd)
 
-    try:
-        os.link(str(tmp), str(target))
         try:
-            tmp.unlink()
-        except OSError:
-            pass
-        return
-    except FileExistsError:
-        try:
-            tmp.unlink()
-        except OSError:
-            pass
-        raise
-    except OSError as exc:
-        # Some filesystems disallow hardlinks; fall back to O_CREAT | O_EXCL.
-        try:
-            tmp.unlink()
-        except OSError:
-            pass
-        if exc.errno not in (errno.EPERM, errno.EACCES, errno.EOPNOTSUPP, errno.EXDEV, errno.EINVAL):
+            os.link(str(tmp), str(target))
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            return
+        except FileExistsError:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
             raise
+        except OSError as exc:
+            # Some filesystems disallow hardlinks; fall back to O_CREAT | O_EXCL.
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            if exc.errno not in (errno.EPERM, errno.EACCES, errno.EOPNOTSUPP, errno.EXDEV, errno.EINVAL):
+                raise
 
     fd2 = os.open(str(target), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     try:

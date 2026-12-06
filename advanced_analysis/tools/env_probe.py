@@ -12,6 +12,8 @@ import json
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from advanced_analysis.config import safe_path_exists
+
 
 class EnvProbe:
     """Strictly passive host capability & telemetry prober (never invokes su or sudo)."""
@@ -70,11 +72,19 @@ class EnvProbe:
 
         bins = {name: (shutil.which(name) is not None) for name in self.STATIC_BINS}
         # Passive existence checks for rooted Android binaries without executing su/sudo
-        bins["magisk"] = bins["magisk"] or Path("/data/adb/magisk").exists()
-        bins["ksud"] = bins["ksud"] or Path("/data/adb/ksu/bin/ksud").exists() or Path("/data/adb/ksud").exists()
-        bins["su"] = bins["su"] or Path("/system/bin/su").exists() or Path("/system/xbin/su").exists()
+        bins["magisk"] = bins["magisk"] or safe_path_exists("/data/adb/magisk")
+        bins["ksud"] = (
+            bins["ksud"]
+            or safe_path_exists("/data/adb/ksu/bin/ksud")
+            or safe_path_exists("/data/adb/ksud")
+        )
+        bins["su"] = (
+            bins["su"]
+            or safe_path_exists("/system/bin/su")
+            or safe_path_exists("/system/xbin/su")
+        )
 
-        is_termux = bool(os.environ.get("TERMUX_VERSION")) or Path("/data/data/com.termux").exists()
+        is_termux = bool(os.environ.get("TERMUX_VERSION")) or safe_path_exists("/data/data/com.termux")
         self._static_cache = {
             "os_name": platform.system(),
             "arch": platform.machine(),
@@ -89,12 +99,15 @@ class EnvProbe:
     @staticmethod
     def _read_free_ram_mb() -> Optional[int]:
         meminfo = Path("/proc/meminfo")
-        if meminfo.is_file():
-            for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
-                if line.startswith("MemAvailable:"):
-                    parts = line.split()
-                    if len(parts) >= 2 and parts[1].isdigit():
-                        return int(parts[1]) // 1024
+        try:
+            if meminfo.is_file():
+                for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if line.startswith("MemAvailable:"):
+                        parts = line.split()
+                        if len(parts) >= 2 and parts[1].isdigit():
+                            return int(parts[1]) // 1024
+        except OSError:
+            return None
         return None
 
     @staticmethod

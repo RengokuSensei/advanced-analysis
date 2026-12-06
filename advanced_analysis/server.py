@@ -105,6 +105,14 @@ class RunSession:
     created_at: float = field(default_factory=time.time)
     thread: Optional[threading.Thread] = None
 
+    def snapshot(
+        self,
+    ) -> Tuple[str, Optional[Dict[str, Any]], str, Optional[str], int, Optional[Dict[str, Any]]]:
+        """Return a consistent lock-protected view of session status, outcome, pause_id, error, and events."""
+        with self.cond:
+            last_ev = self.events[-1][2] if self.events else None
+            return self.status, self.outcome, self.pause_id, self.error, len(self.events), last_ev
+
     def append_event(self, event_name: str, payload: Dict[str, Any]) -> int:
         with self.cond:
             seq = self.next_seq
@@ -114,8 +122,25 @@ class RunSession:
             self.cond.notify_all()
             return seq
 
-    def close_stream(self, event_name: str, payload: Dict[str, Any]) -> int:
+    def close_stream(
+        self,
+        event_name: str,
+        payload: Dict[str, Any],
+        *,
+        status: Optional[str] = None,
+        outcome: Optional[Dict[str, Any]] = None,
+        pause_id: Optional[str] = None,
+        error: Optional[str] = None,
+    ) -> int:
         with self.cond:
+            if outcome is not None:
+                self.outcome = outcome
+            if pause_id is not None:
+                self.pause_id = pause_id
+            if error is not None:
+                self.error = error
+            if status is not None:
+                self.status = status
             seq = self.next_seq
             self.next_seq += 1
             enriched = {"seq": seq, "run_id": self.run_id, **payload}
@@ -251,23 +276,7 @@ class ServerState:
                 )
                 self._finish_session(session, out)
             except Exception as exc:
-                session.status = "error"
-                session.error = f"{type(exc).__name__}: {exc}"
-                session.close_stream(
-                    "abort",
-                    {
-                        "event": "abort",
-                        "reason": session.error,
-                        "status": "error",
-                        "run_status": "failed",
-                        "verification_status": "unverified",
-                        "budget_soft_overrun_s": 0.0,
-                        "skipped_nodes": [],
-                        "defects": [session.error],
-                        "resumable": False,
-                        "checkpoint_id": None,
-                    },
-                )
+                self._fail_session(session, exc)
 
         th = threading.Thread(target=_worker, name=f"aa-worker-{run_id}", daemon=True)
         session.thread = th
@@ -311,33 +320,35 @@ class ServerState:
                 )
                 self._finish_session(session, out)
             except Exception as exc:
-                session.status = "error"
-                session.error = f"{type(exc).__name__}: {exc}"
-                session.close_stream(
-                    "abort",
-                    {
-                        "event": "abort",
-                        "reason": session.error,
-                        "status": "error",
-                        "run_status": "failed",
-                        "verification_status": "unverified",
-                        "budget_soft_overrun_s": 0.0,
-                        "skipped_nodes": [],
-                        "defects": [session.error],
-                        "resumable": False,
-                        "checkpoint_id": None,
-                    },
-                )
+                self._fail_session(session, exc)
 
         th = threading.Thread(target=_worker, name=f"aa-resume-{run_id}", daemon=True)
         session.thread = th
         th.start()
         return session
 
+    def _fail_session(self, session: RunSession, exc: Exception) -> None:
+        err_msg = f"{type(exc).__name__}: {exc}"
+        session.close_stream(
+            "abort",
+            {
+                "event": "abort",
+                "reason": err_msg,
+                "status": "error",
+                "run_status": "failed",
+                "verification_status": "unverified",
+                "budget_soft_overrun_s": 0.0,
+                "skipped_nodes": [],
+                "defects": [err_msg],
+                "resumable": False,
+                "checkpoint_id": None,
+            },
+            status="error",
+            error=err_msg,
+        )
+
     def _finish_session(self, session: RunSession, outcome: Dict[str, Any]) -> None:
         status = str(outcome.get("status", "completed"))
-        session.outcome = outcome
-        session.status = status
         ortho = {
             "run_status": outcome.get("run_status", "completed"),
             "verification_status": outcome.get("verification_status", "unverified"),
@@ -347,7 +358,7 @@ class ServerState:
         }
         if status == "paused":
             pause = outcome.get("pause") or {}
-            session.pause_id = str(pause.get("pause_id", ""))
+            pid = str(pause.get("pause_id", ""))
             session.close_stream(
                 "pause",
                 {
@@ -358,14 +369,14 @@ class ServerState:
                     "pause": pause,
                     "outcome": outcome,
                 },
+                status="paused",
+                outcome=outcome,
+                pause_id=pid,
             )
             return
         if status == "interrupted" or session.cancel_token.is_cancelled:
             reason = str(outcome.get("cancel_reason") or session.cancel_token.reason or "user_cancelled")
-            session.status = "interrupted"
             ckpt_id = outcome.get("checkpoint_id")
-            if ckpt_id:
-                session.pause_id = str(ckpt_id)
             session.close_stream(
                 "abort",
                 {
@@ -377,6 +388,9 @@ class ServerState:
                     "checkpoint_id": ckpt_id,
                     "outcome": outcome,
                 },
+                status="interrupted",
+                outcome=outcome,
+                pause_id=str(ckpt_id) if ckpt_id else None,
             )
             return
         session.close_stream(
@@ -387,6 +401,8 @@ class ServerState:
                 **ortho,
                 "outcome": outcome,
             },
+            status=status,
+            outcome=outcome,
         )
 
     def build_health_payload(self) -> Dict[str, Any]:
@@ -452,10 +468,13 @@ class ServerState:
             rem = max(0.05, deadline - time.monotonic())
             th.join(timeout=rem)
         for rs in sessions:
-            if rs.status == "running":
-                rs.status = "interrupted"
-            if not rs.stream_closed:
-                rs.close_stream("shutdown", {"event": "shutdown", "reason": "server_shutdown", "status": rs.status})
+            with rs.cond:
+                if rs.status == "running":
+                    rs.status = "interrupted"
+                closed = rs.stream_closed
+                cur_status = rs.status
+            if not closed:
+                rs.close_stream("shutdown", {"event": "shutdown", "reason": "server_shutdown", "status": cur_status})
 
 
 class AdvancedAnalysisHTTPServer(ThreadingHTTPServer):
@@ -966,6 +985,27 @@ def safe_undo_in_workspace(
     return status, {"ok": res.ok, "data": res.data, "error": res.error, "tx_id": res.tx_id}
 
 
+def _run_summary_from_session(rs: RunSession) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
+    st, outcome, rs_pause_id, err, ev_count, last_ev = rs.snapshot()
+    pause_id = (
+        rs_pause_id
+        or ((outcome or {}).get("pause") or {}).get("pause_id")
+        or (outcome or {}).get("checkpoint_id")
+        or None
+    )
+    summary = {
+        "run_id": rs.run_id,
+        "status": st,
+        "pause_id": pause_id,
+        "checkpoint_id": pause_id if st == "interrupted" else None,
+        "resumable": bool((outcome or {}).get("resumable", False)),
+        "error": err,
+        "event_count": ev_count,
+        "last_event": last_ev,
+    }
+    return summary, outcome
+
+
 def build_status_snapshot(
     state: ServerState,
     *,
@@ -977,15 +1017,13 @@ def build_status_snapshot(
 
     clean_run = (run_id or "").strip()
     clean_tx = (tx_id or "").strip()
+    target_rs: Optional[RunSession] = None
     detail_outcome: Optional[Dict[str, Any]] = None
     if clean_run:
         if not SAFE_ID_RE.match(clean_run):
             return HTTPStatus.FORBIDDEN, {"error": "invalid_run_id"}
-        rs = state.get_run(clean_run)
-        if rs is not None:
-            if rs.outcome:
-                detail_outcome = rs.outcome
-        else:
+        target_rs = state.get_run(clean_run)
+        if target_rs is None:
             return HTTPStatus.NOT_FOUND, {"error": "run_not_found", "run_id": clean_run}
     elif clean_tx:
         if not SAFE_ID_RE.match(clean_tx):
@@ -1029,40 +1067,12 @@ def build_status_snapshot(
         ],
         "transactions": txs,
     }
-    if clean_run and (rs := state.get_run(clean_run)) is not None:
-        pause_id = (
-            rs.pause_id
-            or ((rs.outcome or {}).get("pause") or {}).get("pause_id")
-            or (rs.outcome or {}).get("checkpoint_id")
-            or None
-        )
-        payload["run"] = {
-            "run_id": rs.run_id,
-            "status": rs.status,
-            "pause_id": pause_id,
-            "checkpoint_id": pause_id if rs.status == "interrupted" else None,
-            "resumable": bool((rs.outcome or {}).get("resumable", False)),
-            "error": rs.error,
-            "event_count": len(rs.events),
-            "last_event": rs.events[-1][2] if rs.events else None,
-        }
-    elif active_run_obj is not None:
-        pause_id = (
-            active_run_obj.pause_id
-            or ((active_run_obj.outcome or {}).get("pause") or {}).get("pause_id")
-            or (active_run_obj.outcome or {}).get("checkpoint_id")
-            or None
-        )
-        payload["run"] = {
-            "run_id": active_run_obj.run_id,
-            "status": active_run_obj.status,
-            "pause_id": pause_id,
-            "checkpoint_id": pause_id if active_run_obj.status == "interrupted" else None,
-            "resumable": bool((active_run_obj.outcome or {}).get("resumable", False)),
-            "error": active_run_obj.error,
-            "event_count": len(active_run_obj.events),
-            "last_event": active_run_obj.events[-1][2] if active_run_obj.events else None,
-        }
+    snap_rs = target_rs or active_run_obj
+    if snap_rs is not None:
+        run_summary, rs_outcome = _run_summary_from_session(snap_rs)
+        payload["run"] = run_summary
+        if rs_outcome is not None and detail_outcome is None:
+            detail_outcome = rs_outcome
     if detail_outcome is not None:
         payload["detail"] = detail_outcome
         payload["stealth"] = format_stealth_output(detail_outcome)

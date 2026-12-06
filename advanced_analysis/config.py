@@ -67,6 +67,22 @@ BACKEND_DEFAULT_URLS: Dict[str, str] = {
 }
 
 
+def safe_path_exists(path: str | Path) -> bool:
+    """Return True if *path* exists, treating PermissionError/OSError (e.g. Android SELinux) as False."""
+    try:
+        return Path(path).exists()
+    except OSError:
+        return False
+
+
+def safe_path_is_dir(path: str | Path) -> bool:
+    """Return True if *path* is an existing directory, treating OSError as False."""
+    try:
+        return Path(path).is_dir()
+    except OSError:
+        return False
+
+
 def resolve_temp_dir() -> str:
     """Resolve temp directory cleanly across Linux, Windows, and Android Termux ($PREFIX/tmp)."""
     tmpdir = os.environ.get("TMPDIR", "").strip()
@@ -75,7 +91,7 @@ def resolve_temp_dir() -> str:
     prefix = os.environ.get("PREFIX", "").strip()
     if prefix:
         p = Path(prefix) / "tmp"
-        if p.is_dir():
+        if safe_path_is_dir(p):
             return str(p)
     return tempfile.gettempdir()
 
@@ -98,7 +114,7 @@ class PlatformInfo:
     @classmethod
     def detect(cls) -> "PlatformInfo":
         sys_name = platform.system()
-        is_termux = bool(os.environ.get("TERMUX_VERSION")) or Path("/data/data/com.termux").exists()
+        is_termux = bool(os.environ.get("TERMUX_VERSION")) or safe_path_exists("/data/data/com.termux")
         probe_bins = ("git", "ffmpeg", "node", "uv", "su", "sudo", "llama-server", "ollama")
         tools = {name: shutil.which(name) is not None for name in probe_bins}
         return cls(

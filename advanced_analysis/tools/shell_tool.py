@@ -22,9 +22,33 @@ MAX_CHECKPOINT_FILE_BYTES = 20 * 1024 * 1024  # 20 MB cap matching AuditStore
 KEEP_CHECKPOINT_REFS = 20
 
 
+def _trusted_termux_ld_preload() -> str:
+    """Preserve Termux libtermux-exec.so under $PREFIX/lib when running in Termux."""
+    prefix = os.environ.get("PREFIX", "").strip()
+    raw_preload = os.environ.get("LD_PRELOAD", "").strip()
+    if not prefix or not raw_preload:
+        return ""
+    if not (os.environ.get("TERMUX_VERSION") or prefix.startswith("/data/data/com.termux")):
+        return ""
+    lib_dir = os.path.normpath(os.path.join(prefix, "lib"))
+    kept: List[str] = []
+    for entry in raw_preload.split(os.pathsep):
+        cand = entry.strip()
+        if not cand:
+            continue
+        norm = os.path.normpath(cand)
+        base = os.path.basename(norm)
+        if os.path.dirname(norm) == lib_dir and base.startswith("libtermux-exec") and base.endswith(".so"):
+            kept.append(cand)
+    return os.pathsep.join(kept)
+
+
 def scrub_env(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
     env = {k: os.environ[k] for k in SAFE_ENV_KEYS if k in os.environ}
     env.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
+    termux_preload = _trusted_termux_ld_preload()
+    if termux_preload:
+        env["LD_PRELOAD"] = termux_preload
     if extra:
         env.update(extra)
     return env
