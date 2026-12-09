@@ -170,7 +170,9 @@ class TestStep6ACoreCleanups(unittest.TestCase):
             self.assertNotIn("Social Retention", seen_phi_prompts[0])
             self.assertNotIn("Cinematic Tension", seen_phi_prompts[0])
 
-            # Contrast: coding bugfix task without filename retains search_files
+            # Contrast: coding bugfix task without filename retains search_files when workspace >25 files
+            for idx in range(26):
+                (root / f"mod_{idx}.py").write_text(f"X = {idx}\n", encoding="utf-8")
             seen_coding_tools: List[List[str]] = []
 
             def coding_resp(msgs, kw):
@@ -211,9 +213,12 @@ class TestStep6ACoreCleanups(unittest.TestCase):
                 return ModelResponse(content='{"pattern": ""}')
 
             with tempfile.TemporaryDirectory() as tmp:
+                troot = Path(tmp)
+                for idx in range(26):
+                    (troot / f"pkg_{idx}.py").write_text(f"VAL = {idx}\n", encoding="utf-8")
                 out = asyncio.run(run_task(
                     prompt,
-                    root=Path(tmp),
+                    root=troot,
                     adapter=MockModelAdapter(_resp),
                     config=EngineConfig.for_profile("flagship"),
                     tier_override=1,

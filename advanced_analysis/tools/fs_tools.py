@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import os
 import re
@@ -104,6 +105,38 @@ def _has_placeholder(text: str) -> bool:
     return any(re.search(pat, text, re.IGNORECASE) for pat in PLACEHOLDER_PATTERNS)
 
 
+LINE_NUM_ECHO_RE = re.compile(r"^L\d+: ?")
+
+
+def _strip_line_prefixes(text: str) -> Tuple[str, bool]:
+    """Strip accidental read_file 'L<num>: ' prefixes on multi-line blocks (>=2 lines & >=60%)."""
+    lines = text.splitlines()
+    non_empty = [ln for ln in lines if ln.strip()]
+    if len(non_empty) < 2:
+        return text, False
+    matched = sum(1 for ln in non_empty if LINE_NUM_ECHO_RE.match(ln))
+    if matched < 2 or (matched / len(non_empty)) < 0.60:
+        return text, False
+    stripped = [LINE_NUM_ECHO_RE.sub("", ln) for ln in lines]
+    result = "\n".join(stripped)
+    if text.endswith("\n") and stripped:
+        result += "\n"
+    return result, True
+
+
+def _check_python_syntax(target: Path, content: str, *, label: str) -> Optional[str]:
+    """Run stdlib ast.parse() on Python files to return immediate line-level syntax feedback."""
+    if target.suffix.lower() not in (".py", ".pyi"):
+        return None
+    try:
+        ast.parse(content, filename=label)
+        return None
+    except SyntaxError as exc:
+        line_no = exc.lineno or "?"
+        msg = exc.msg or str(exc)
+        return f"{type(exc).__name__} at line {line_no}: {msg}"
+
+
 async def read_file(
     root: Path,
     path: str,
@@ -174,6 +207,8 @@ async def write_file(
     except PermissionError as exc:
         return ToolResult(ok=False, error=str(exc), exit_code=1)
 
+    content, stripped_prefixes = _strip_line_prefixes(content)
+
     if _has_placeholder(content):
         return ToolResult(ok=False, error="PLACEHOLDER_REJECTED: lazy ellipsis placeholder detected.", exit_code=1)
 
@@ -207,9 +242,19 @@ async def write_file(
     if audit is not None:
         audit.finalize_tx_file(tx_id, target, node=node, branch_id=branch_id)
 
+    rel_path = str(target.relative_to(root.resolve()))
+    data: Dict[str, Any] = {"path": rel_path, "content_hash": new_hash, "bytes": len(payload)}
+    if stripped_prefixes:
+        data["note"] = "Stripped accidental L<num>: line prefixes"
+    syntax_err = _check_python_syntax(target, content, label=rel_path)
+    if syntax_err:
+        data["syntax_error"] = syntax_err
+        data["syntax_ok"] = False
+
     return ToolResult(
         ok=True,
-        data={"path": str(target.relative_to(root.resolve())), "content_hash": new_hash, "bytes": len(payload)},
+        data=data,
+        error=syntax_err or "",
         tx_id=tx_id,
         retry_safe=False,
         duration_ms=round((time.perf_counter() - t0) * 1000.0, 3),
@@ -305,10 +350,12 @@ async def line_edit(
     orig_lines = raw_text.splitlines()
 
     validated: List[Dict[str, Any]] = []
+    stripped_prefixes = False
     for idx, h in enumerate(hunks):
         s, e = int(h["start_line"]), int(h["end_line"])
-        target_block = str(h["target_block"])
-        replacement = str(h["replacement"])
+        target_block, tb_stripped = _strip_line_prefixes(str(h["target_block"]))
+        replacement, rep_stripped = _strip_line_prefixes(str(h["replacement"]))
+        stripped_prefixes = stripped_prefixes or tb_stripped or rep_stripped
         if _has_placeholder(replacement):
             return ToolResult(ok=False, error=f"PLACEHOLDER_REJECTED in hunk {idx}", exit_code=1)
         rs, re_line, fail_reason = _resolve_hunk_span(orig_lines, s, e, target_block)
@@ -354,9 +401,19 @@ async def line_edit(
     if audit is not None:
         audit.finalize_tx_file(tx_id, target, node=node, branch_id=branch_id)
 
+    rel_path = str(target.relative_to(root.resolve()))
+    data: Dict[str, Any] = {"path": rel_path, "content_hash": new_hash, "hunks_applied": len(asc)}
+    if stripped_prefixes:
+        data["note"] = "Stripped accidental L<num>: line prefixes"
+    syntax_err = _check_python_syntax(target, final_text, label=rel_path)
+    if syntax_err:
+        data["syntax_error"] = syntax_err
+        data["syntax_ok"] = False
+
     return ToolResult(
         ok=True,
-        data={"path": str(target.relative_to(root.resolve())), "content_hash": new_hash, "hunks_applied": len(asc)},
+        data=data,
+        error=syntax_err or "",
         tx_id=tx_id,
         retry_safe=False,
         duration_ms=round((time.perf_counter() - t0) * 1000.0, 3),

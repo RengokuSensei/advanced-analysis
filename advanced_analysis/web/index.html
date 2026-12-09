@@ -774,8 +774,10 @@
           return;
         }
         if (vStatus) {
-          verifyStatusBadge.textContent = "verify: " + vStatus;
-          verifyStatusBadge.className = "badge " + (vStatus === "checks_passed" ? "ok" : (vStatus === "reviewed_only" ? "" : "warn"));
+          verifyStatusBadge.textContent = vStatus === "reviewed_only"
+            ? "verify: Reviewed only (not fact-checked)"
+            : ("verify: " + vStatus);
+          verifyStatusBadge.className = "badge " + (vStatus === "checks_passed" ? "ok" : (vStatus === "reviewed_only" ? "warn" : "warn"));
           verifyStatusBadge.classList.remove("hidden");
         }
 

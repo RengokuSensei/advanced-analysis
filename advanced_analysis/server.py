@@ -226,6 +226,7 @@ class ServerState:
                 tier2_api_key=base_cfg.backend.tier2_api_key,
                 api_key=base_cfg.backend.tier2_api_key or base_cfg.backend.api_key,
                 timeout_seconds=base_cfg.backend.timeout_seconds,
+                idle_timeout_seconds=base_cfg.backend.idle_timeout_seconds,
                 supports_vision=base_cfg.backend.supports_vision,
                 supports_tools=base_cfg.backend.supports_tools,
             )

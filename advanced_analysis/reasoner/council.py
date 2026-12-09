@@ -8,7 +8,9 @@ import json
 import os
 import re
 import secrets
+import socket
 import time
+import urllib.error
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -30,6 +32,7 @@ from advanced_analysis.llm.adapter import (
     ChatMessage,
     ModelAdapter,
     OpenAICompatAdapter,
+    _is_timeout_error,
     extract_json_resilient,
     probe_endpoint,
 )
@@ -387,7 +390,7 @@ class ScoutNode(Node):
             ),
         }
 
-    def _walk_workspace(self, limit: int = 40) -> List[str]:
+    def _walk_workspace_bounded(self, limit: int = 40) -> Tuple[List[str], bool]:
         found: List[str] = []
         for cur_dir, dirnames, filenames in os.walk(self.session.root, followlinks=False):
             dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_DIRS)
@@ -397,15 +400,19 @@ class ScoutNode(Node):
                     found.append(str(p.resolve().relative_to(self.session.root)))
                 except ValueError:
                     continue
-                if len(found) >= limit:
-                    return found
-        return found
+                if len(found) > limit:
+                    return found[:limit], True
+        return found, False
+
+    def _walk_workspace(self, limit: int = 40) -> List[str]:
+        files, _ = self._walk_workspace_bounded(limit=limit)
+        return files
 
     async def exec(self, prep_res: Dict[str, Any]) -> Dict[str, Any]:
         assert self.session.env_probe is not None
         static_env = self.session.env_probe.static()
         dynamic_env = self.session.env_probe.dynamic()
-        ws_files = self._walk_workspace()
+        ws_files, ws_truncated = self._walk_workspace_bounded(limit=40)
 
         git_status = ""
         if (self.session.root / ".git").exists():
@@ -464,6 +471,7 @@ class ScoutNode(Node):
             "env_static": static_env,
             "env_dynamic": dynamic_env,
             "workspace_files": ws_files,
+            "workspace_truncated": ws_truncated,
             "git_status": git_status,
             "probed_files": probed_files,
             "probed_media": probed_media,
@@ -518,9 +526,11 @@ async def _run_tool_loop(
     reserve_calls: int = 0,
     enable_thinking: Optional[bool] = None,
     temperature: float = 0.05,
+    max_tokens: int = 3072,
     prior_records: Sequence[Dict[str, Any]] = (),
     pending_tool: Optional[Dict[str, Any]] = None,
     model_override: Optional[str] = None,
+    grace_approved_shell_no_llm: bool = False,
 ) -> Dict[str, Any]:
     assert runtime.adapter is not None
     adapter = runtime.adapter
@@ -529,6 +539,7 @@ async def _run_tool_loop(
     breaker_tripped = False
     reserved_stop = False
     pause_info: Optional[Dict[str, Any]] = None
+    approved_shell_exit_code: Optional[int] = None
     total_usage = {"prompt_tokens": 0, "completion_tokens": 0, "llm_calls": 0, "thinking_tokens": 0}
     active_schemas = tool_schemas if tool_schemas is not None else TOOL_SCHEMAS
     malformed_retries = 0
@@ -562,6 +573,7 @@ async def _run_tool_loop(
                 "breaker_tripped": breaker_tripped,
                 "reserved_stop": False,
                 "pause_info": None,
+                "approved_shell_exit_code": None,
                 "_usage": total_usage,
             }
         if not res.ok and res.error.startswith("APPROVAL_REQUIRED:") and isinstance(res.data, dict):
@@ -579,8 +591,32 @@ async def _run_tool_loop(
                 "breaker_tripped": False,
                 "reserved_stop": False,
                 "pause_info": pause_info,
+                "approved_shell_exit_code": None,
                 "_usage": total_usage,
             }
+        if pt_name == "run_shell":
+            approved_shell_exit_code = int(res.exit_code)
+            if grace_approved_shell_no_llm:
+                stdout_snip = ""
+                if isinstance(res.data, dict):
+                    stdout_snip = str(res.data.get("stdout", "") or res.data.get("stderr", "")).strip()[:500]
+                if res.ok and res.exit_code == 0:
+                    final_answer = final_answer or (
+                        f"Approved command executed cleanly (exit_code=0).\n{stdout_snip}".strip()
+                    )
+                else:
+                    final_answer = final_answer or (
+                        f"Approved command exited {res.exit_code}.\n{res.error or stdout_snip}".strip()
+                    )
+                return {
+                    "final_answer": final_answer,
+                    "records": records,
+                    "breaker_tripped": False,
+                    "reserved_stop": False,
+                    "pause_info": None,
+                    "approved_shell_exit_code": approved_shell_exit_code,
+                    "_usage": total_usage,
+                }
 
     for step in range(max_steps):
         runtime.check_cancelled()
@@ -617,6 +653,7 @@ async def _run_tool_loop(
                     model=model_override,
                     tools=active_schemas,
                     temperature=temperature,
+                    max_tokens=max_tokens,
                     enable_thinking=enable_thinking,
                 )
                 raw_content = resp.content
@@ -757,6 +794,7 @@ async def _run_tool_loop(
         "breaker_tripped": breaker_tripped,
         "reserved_stop": reserved_stop,
         "pause_info": pause_info,
+        "approved_shell_exit_code": approved_shell_exit_code,
         "_usage": total_usage,
     }
 
@@ -805,6 +843,7 @@ class BuilderNode(Node):
             "prior_pre_hashes": _unfreeze(bldr_ns.get("pre_target_hashes") or {}),
             "prior_targets": _unfreeze(bldr_ns.get("target_candidates") or []),
             "prior_explicit_targets": _unfreeze(bldr_ns.get("explicit_targets") or []),
+            "approved_shell_resume": bool(task_ns.get("approved_shell_resume", False)),
         }
 
     async def exec(self, prep_res: Dict[str, Any]) -> Dict[str, Any]:
@@ -837,6 +876,7 @@ class BuilderNode(Node):
                     adv_msgs,
                     tools=[],
                     temperature=0.1,
+                    max_tokens=3072,
                     enable_thinking=self.config.builder_enable_thinking,
                 )
             tin_step = int(resp.usage.get("prompt_tokens", 0))
@@ -912,6 +952,23 @@ class BuilderNode(Node):
             and bool(target_candidates)
             and bool(MUTATION_VERB_RE.search(prep_res["task_text"]))
         )
+        scout_ws_files = list(prep_res["scout"].get("workspace_files") or ())
+        ws_truncated = bool(prep_res["scout"].get("workspace_truncated", False))
+        small_ws_non_truncated = (not ws_truncated) and (len(scout_ws_files) <= 25)
+        task_has_file_ref = bool(
+            explicit_targets
+            or target_candidates
+            or FILE_HINT_RE.search(prep_res["task_text"])
+            or PATH_HINT_RE.search(prep_res["task_text"])
+        )
+        empty_no_targets = (not ws_truncated) and (len(scout_ws_files) == 0) and (not task_has_file_ref)
+        exclude_search = advisory_no_mutation or small_ws_non_truncated
+        exclude_read = empty_no_targets
+        if empty_no_targets:
+            sys_prompt = (
+                "You are Builder. The workspace is currently empty (0 files) and no target files were named. "
+                f"Answer directly and concisely unless file creation or shell verification is genuinely required. {tool_hint}"
+            )
         pre_target_hashes = dict(
             prep_res.get("prior_pre_hashes")
             or _hash_rel_paths(self.session.root, target_candidates)
@@ -943,7 +1000,7 @@ class BuilderNode(Node):
             self.runtime, self.config, has_media=has_media, node=self.name,
         )
         scout_brief = json.dumps({
-            "workspace_files": list(prep_res["scout"].get("workspace_files", ()))[:20],
+            "workspace_files": scout_ws_files[:25],
             "already_read_paths": list(probed_compact.keys()),
             "probed_files": probed_compact,
             "probed_media": dict(prep_res["scout"].get("probed_media", {})),
@@ -955,6 +1012,10 @@ class BuilderNode(Node):
         if prep_res["plan"].get("boundary_statement"):
             plan_note += f"\nBOUNDARY: {prep_res['plan']['boundary_statement']}"
         user_prompt = f"TASK:\n{prep_res['task_text']}{plan_note}\n\nSCOUT SNAPSHOT:\n{scout_brief}"
+        rem_s_now: Optional[float] = None
+        if self.runtime.budget_snapshot_fn is not None:
+            _, rem_s_now, _ = self.runtime.budget_snapshot_fn()
+        grace_no_llm = bool(prep_res.get("approved_shell_resume")) and (rem_s_now is not None and rem_s_now <= 0.0)
         loop_res = await _run_tool_loop(
             role_name="Builder",
             system_prompt=sys_prompt,
@@ -963,13 +1024,19 @@ class BuilderNode(Node):
             runtime=self.runtime,
             session=self.session,
             supports_tools=self.config.backend.supports_tools,
-            tool_schemas=get_scoped_tool_schemas(include_media=has_media, exclude_search=advisory_no_mutation),
+            tool_schemas=get_scoped_tool_schemas(
+                include_media=has_media,
+                exclude_search=exclude_search,
+                exclude_read=exclude_read,
+            ),
             reserve_calls=reserve_calls,
             enable_thinking=self.config.builder_enable_thinking,
             temperature=0.05,
+            max_tokens=3072,
             prior_records=prep_res["prior_records"],
             pending_tool=prep_res["pending_tool"],
             model_override=vision_model,
+            grace_approved_shell_no_llm=grace_no_llm,
         )
         loop_res["_usage"]["stage_a_cap"] = int(self.config.stage_a_budgets.get("builder", 768))
         per_file_diags = await _collect_per_file_diagnostics(self.session)
@@ -1038,6 +1105,7 @@ class BuilderNode(Node):
             "builder_tool_history": exec_res["records"],
             "breaker_tripped": exec_res["breaker_tripped"],
             "pause_info": exec_res["pause_info"],
+            "approved_shell_exit_code": exec_res.get("approved_shell_exit_code"),
             "_usage": exec_res["_usage"],
         }))
         if exec_res["pause_info"]:
@@ -1544,7 +1612,17 @@ async def _run_budgeted_flow(
         if gate_tier is not None and int(gate_tier) != tracker.tier:
             tracker.sync_tier(int(gate_tier), config.tier_budgets)
 
-        if step > 0 or has_prior_budget:
+        approved_shell_resume = bool(store.view().namespace("task").get("approved_shell_resume", False))
+        allow_grace_node = False
+        if approved_shell_resume:
+            if step == 0 and current.name == "Builder":
+                allow_grace_node = True
+            elif current.name == "BlindInspector":
+                bldr_after = _unfreeze(store.view().namespace("builder"))
+                if bldr_after.get("approved_shell_exit_code") == 0:
+                    allow_grace_node = True
+
+        if (step > 0 or has_prior_budget) and not allow_grace_node:
             remaining = _remaining_pipeline_nodes(current.name, tracker.tier)
             ok_budget, disclosure = tracker.check_boundary(
                 current.name, completed_nodes=completed, remaining_nodes=remaining,
@@ -1632,7 +1710,9 @@ async def _run_budgeted_flow(
             cancel_disclosure["checkpoint_id"] = cancel_pause.pause_id
             cancel_disclosure["pause"] = cancel_pause.to_dict()
             return last_action, f"cancelled:{cancel_reason}", cancel_disclosure, tracker
-        except TimeoutError:
+        except (TimeoutError, socket.timeout, urllib.error.URLError) as exc:
+            if isinstance(exc, urllib.error.URLError) and not _is_timeout_error(exc):
+                raise
             flushed = dict(flow.runtime.in_flight_usage.get(current.name, {}))
             f_in = int(flushed.get("prompt_tokens", 0))
             f_out = int(flushed.get("completion_tokens", 0))
@@ -1646,6 +1726,34 @@ async def _run_budgeted_flow(
                 thinking_tokens=f_think,
             )
             flow.runtime.in_flight_usage.pop(current.name, None)
+            partial = flow.runtime.partial_node_state.get(current.name)
+            if partial and current.name == "Builder":
+                await store.commit(
+                    "builder",
+                    _unfreeze({
+                        "builder_tool_history": list(partial.get("records", ())),
+                        "touched_files": list(partial.get("touched_files", session.touched_files)),
+                        "edited_baselines": dict(partial.get("edited_baselines", session.edited_baselines)),
+                        "behavioral_checks": list(partial.get("behavioral_checks", session.behavioral_checks)),
+                        "advisory_no_mutation": bool(partial.get("advisory_no_mutation", False)),
+                        "tests_required": bool(partial.get("tests_required", False)),
+                        "mutation_expected": bool(partial.get("mutation_expected", False)),
+                        "target_candidates": list(partial.get("target_candidates", ())),
+                        "explicit_targets": list(partial.get("explicit_targets", ())),
+                        "pre_target_hashes": dict(partial.get("pre_target_hashes", {})),
+                        "timed_out": True,
+                    }),
+                )
+            elif partial and current.name == "Refiner":
+                await store.commit(
+                    "refiner",
+                    _unfreeze({
+                        "builder_tool_history": list(partial.get("records", ())),
+                        "per_file_diagnostics": dict(partial.get("per_file_diagnostics", {})),
+                        "behavioral_checks": list(partial.get("behavioral_checks", session.behavioral_checks)),
+                        "timed_out": True,
+                    }),
+                )
             elapsed_at_kill = tracker.processing_s()
             await flow.runtime.emit(
                 current.name,
@@ -1807,28 +1915,63 @@ def _extract_final_outcome(
         if leak_msg not in defects_list:
             defects_list.append(leak_msg)
 
-    mut_expected = bool(bldr.get("mutation_expected", False))
-    target_cands = list(bldr.get("target_candidates") or [])
-    explicit_targets = list(bldr.get("explicit_targets") or [])
-    pre_hashes = dict(bldr.get("pre_target_hashes") or {})
-    _, untouched_now, mut_unchanged_now = _evaluate_mutation_targets(
-        session.root,
-        mutation_expected=mut_expected,
-        target_candidates=target_cands,
-        pre_hashes=pre_hashes,
-        explicit_targets=explicit_targets,
+    task_text = str(task_ns.get("task_text", ""))
+    scout_ns = ns.get("scout", {})
+    advisory_mode = bool(
+        bldr.get("advisory_no_mutation")
+        if bldr and "advisory_no_mutation" in bldr
+        else is_advisory_no_mutation_task(task_text, scout_ns)
     )
+    explicit_targets = list(
+        bldr.get("explicit_targets")
+        or _extract_explicit_mutation_targets(task_text, session.root)
+    )
+    target_cands = list(
+        bldr.get("target_candidates")
+        or _extract_target_candidates(task_text, scout_ns, session.root)
+    )
+    for rel in explicit_targets:
+        if rel not in target_cands:
+            target_cands.append(rel)
+    if bldr and "mutation_expected" in bldr:
+        mut_expected = bool(bldr.get("mutation_expected", False))
+    else:
+        mut_expected = (not advisory_mode) and bool(target_cands) and bool(MUTATION_VERB_RE.search(task_text))
+
+    pre_hashes = dict(bldr.get("pre_target_hashes") or {})
+    if mut_expected and pre_hashes:
+        _, untouched_now, mut_unchanged_now = _evaluate_mutation_targets(
+            session.root,
+            mutation_expected=mut_expected,
+            target_candidates=target_cands,
+            pre_hashes=pre_hashes,
+            explicit_targets=explicit_targets,
+        )
+    elif mut_expected:
+        touched_set = set(session.touched_files) | set(bldr.get("touched_files", ()))
+        if explicit_targets:
+            untouched_now = [rel for rel in explicit_targets if rel not in touched_set]
+            mut_unchanged_now = bool(untouched_now)
+        elif target_cands:
+            any_touched = any(rel in touched_set for rel in target_cands)
+            untouched_now = [] if any_touched else list(target_cands)
+            mut_unchanged_now = not any_touched
+        else:
+            untouched_now = []
+            mut_unchanged_now = False
+    else:
+        untouched_now = []
+        mut_unchanged_now = False
     if mut_unchanged_now:
         targets_str = ", ".join(untouched_now or ["workspace"])
         mut_msg = f"Expected file mutation left target file(s) unchanged: {targets_str}"
         if mut_msg not in defects_list:
             defects_list.append(mut_msg)
 
-    advisory_mode = bool(bldr.get("advisory_no_mutation", False))
     tests_required = bool(
         bldr.get("tests_required", False)
-        or _workspace_has_test_files(session.root, ns.get("scout"))
-        or bool(TEST_REQUEST_RE.search(str(task_ns.get("task_text", ""))))
+        or _workspace_has_test_files(session.root, scout_ns)
+        or bool(TEST_REQUEST_RE.search(task_text))
     )
     tests_missing = (
         (not advisory_mode)
@@ -1978,6 +2121,7 @@ async def resume_task(
     approve: bool = False,
     answer: Optional[str] = None,
     force: bool = False,
+    tier_override: Any = None,
     time_fn: Callable[[], float] = time.monotonic,
     wall_clock_fn: Callable[[], float] = time.time,
     on_event: Optional[Callable[[ProgressEvent], Any]] = None,
@@ -1994,12 +2138,29 @@ async def resume_task(
     pause_wait_s = max(0.0, float(wall_clock_fn()) - float(pause.created_at))
     budget_ns = dict(store.state_dict().get("namespaces", {}).get("budget", {}))
     budget_ns["paused_s"] = round(float(budget_ns.get("paused_s", 0.0)) + pause_wait_s, 3)
+    if tier_override in (0, 1, 2, "0", "1", "2"):
+        budget_ns["tier"] = int(tier_override)
     await store.commit("budget", budget_ns)
 
+    task_ns = dict(_unfreeze(store.view().namespace("task")))
+    task_changed = False
     if answer is not None:
-        task_ns = dict(_unfreeze(store.view().namespace("task")))
         task_ns["user_clarification"] = answer
         task_ns["task_text"] = f"{task_ns.get('task_text', '')}\n\nUSER CLARIFICATION: {answer}".strip()
+        task_changed = True
+    approved_shell_resume = bool(approve and pause.kind == "shell_approval")
+    if bool(task_ns.get("approved_shell_resume", False)) != approved_shell_resume:
+        task_ns["approved_shell_resume"] = approved_shell_resume
+        task_changed = True
+    if tier_override in (0, 1, 2, "0", "1", "2"):
+        ov_int = int(tier_override)
+        task_ns["tier_override"] = ov_int
+        task_changed = True
+        gate_ns = dict(_unfreeze(store.view().namespace("gate")))
+        if gate_ns:
+            gate_ns["tier"] = ov_int
+            await store.commit("gate", gate_ns)
+    if task_changed:
         await store.commit("task", task_ns)
 
     session = ToolSession(root=root, profile=cfg.profile)

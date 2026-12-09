@@ -75,7 +75,7 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "write_file",
-            "description": "Create or replace a workspace file cleanly without placeholders.",
+            "description": "Create or replace a workspace file cleanly without placeholders or 'L<num>: ' prefixes.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -169,6 +169,7 @@ def get_scoped_tool_schemas(
     *,
     include_media: bool = False,
     exclude_search: bool = False,
+    exclude_read: bool = False,
 ) -> List[Dict[str, Any]]:
     """Scope exposed tool schemas to task needs to save prompt tokens on 4B-9B models."""
     excluded = set()
@@ -176,6 +177,8 @@ def get_scoped_tool_schemas(
         excluded.update(MEDIA_TOOL_NAMES)
     if exclude_search:
         excluded.update(SEARCH_TOOL_NAMES)
+    if exclude_read:
+        excluded.add("read_file")
     if not excluded:
         return list(TOOL_SCHEMAS)
     return [t for t in TOOL_SCHEMAS if t["function"]["name"] not in excluded]
@@ -260,6 +263,10 @@ def compact_tool_summary(tool_name: str, res: ToolResult) -> str:
     if res.ok and isinstance(res.data, dict):
         if "path" in res.data:
             summary = str(res.data["path"])
+            if res.data.get("note"):
+                summary += f" [{res.data['note']}]"
+            if res.data.get("syntax_error"):
+                summary += f" [SYNTAX_ERROR: {res.data['syntax_error']}]"
         elif "matches" in res.data:
             n_m = len(res.data["matches"])
             m_paths = res.data.get("matching_paths")

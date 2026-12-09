@@ -332,6 +332,30 @@ class ModelAdapter(ABC):
         )
 
 
+class LLMTimeoutError(TimeoutError):
+    """Socket TTFT or stream idle timeout that fails closed without retrying a wedged slot."""
+
+    retry_safe: bool = False
+
+
+def _is_timeout_error(exc: BaseException) -> bool:
+    """Return True when *exc* (or its causal chain) represents a socket/read timeout."""
+    seen: set[int] = set()
+    cur: Optional[BaseException] = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, (TimeoutError, socket.timeout)):
+            return True
+        if isinstance(cur, urllib.error.URLError):
+            reason = getattr(cur, "reason", None)
+            if isinstance(reason, BaseException) and _is_timeout_error(reason):
+                return True
+            if "timed out" in str(cur).lower() or "timeout" in str(cur).lower():
+                return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
 class OpenAICompatAdapter(ModelAdapter):
     """Stdlib HTTP adapter for Jan, llama.cpp server, Ollama, and OpenAI-compatible APIs."""
 
@@ -350,6 +374,7 @@ class OpenAICompatAdapter(ModelAdapter):
         response_format: Optional[Dict[str, Any]] = None,
         enable_thinking: Optional[bool] = None,
         timeout_s: Optional[float] = None,
+        idle_timeout_s: Optional[float] = None,
     ) -> ModelResponse:
         payload: Dict[str, Any] = {
             "model": model or self.config.model,
@@ -365,12 +390,17 @@ class OpenAICompatAdapter(ModelAdapter):
         if enable_thinking is not None and self.config.preset in ("jan", "llama_server", "ollama"):
             payload["chat_template_kwargs"] = {"enable_thinking": bool(enable_thinking)}
 
-        data = json.dumps(payload).encode("utf-8")
         headers = {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {self.config.api_key}",
         }
         effective_timeout = float(timeout_s if timeout_s is not None else self.config.timeout_seconds)
+        idle_val = float(
+            idle_timeout_s
+            if idle_timeout_s is not None
+            else getattr(self.config, "idle_timeout_seconds", 120.0)
+        )
+        chunk_idle_timeout = min(effective_timeout, max(0.05, idle_val))
         from advanced_analysis.core.flow import CancelledError, get_active_cancel_token
 
         cancel_token = get_active_cancel_token()
@@ -385,27 +415,56 @@ class OpenAICompatAdapter(ModelAdapter):
 
         try:
             if is_mocked or parsed_url.scheme not in ("http", "https") or (has_proxy and not is_loopback):
+                data = json.dumps(payload).encode("utf-8")
                 req = urllib.request.Request(self.endpoint, data=data, headers=headers, method="POST")
                 with open_url_loopback_safe(req, timeout=effective_timeout) as resp:
                     raw_body = json.loads(resp.read().decode("utf-8"))
             else:
-                raw_bytes = _direct_post_abortable(
-                    self.endpoint,
-                    parsed_url,
-                    data=data,
-                    headers=headers,
-                    timeout=effective_timeout,
-                    cancel_token=cancel_token,
-                )
-                raw_body = json.loads(raw_bytes.decode("utf-8"))
+                stream_payload = dict(payload)
+                stream_payload["stream"] = True
+                stream_payload["stream_options"] = {"include_usage": True}
+                stream_data = json.dumps(stream_payload).encode("utf-8")
+                try:
+                    raw_body = _post_chat_completion_abortable(
+                        self.endpoint,
+                        parsed_url,
+                        data=stream_data,
+                        headers=headers,
+                        timeout=effective_timeout,
+                        idle_timeout=chunk_idle_timeout,
+                        cancel_token=cancel_token,
+                    )
+                except urllib.error.HTTPError as exc:
+                    err_txt = exc.read().decode("utf-8", errors="replace")
+                    if exc.code == 400 and "stream_options" in err_txt.lower():
+                        stream_payload.pop("stream_options", None)
+                        raw_body = _post_chat_completion_abortable(
+                            self.endpoint,
+                            parsed_url,
+                            data=json.dumps(stream_payload).encode("utf-8"),
+                            headers=headers,
+                            timeout=effective_timeout,
+                            idle_timeout=chunk_idle_timeout,
+                            cancel_token=cancel_token,
+                        )
+                    else:
+                        raise RuntimeError(f"HTTP {exc.code} from {self.endpoint}: {err_txt[:1000]}") from exc
         except CancelledError:
             raise
+        except TimeoutError as exc:
+            if cancel_token is not None and cancel_token.is_cancelled:
+                raise CancelledError(cancel_token.reason) from exc
+            if isinstance(exc, LLMTimeoutError):
+                raise
+            raise LLMTimeoutError(f"LLM request timed out at {self.endpoint}: {exc}") from exc
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")[:1000]
             raise RuntimeError(f"HTTP {exc.code} from {self.endpoint}: {detail}") from exc
         except urllib.error.URLError as exc:
             if cancel_token is not None and cancel_token.is_cancelled:
                 raise CancelledError(cancel_token.reason) from exc
+            if _is_timeout_error(exc):
+                raise LLMTimeoutError(f"LLM request timed out at {self.endpoint}: {exc}") from exc
             raise RuntimeError(
                 f"Cannot connect to {self.endpoint}. Verify Jan Local API Server / llama-server is running. Error: {exc}"
             ) from exc
@@ -460,27 +519,16 @@ class MockModelAdapter(ModelAdapter):
         return self._responder(messages, kwargs)
 
 
-def _direct_post_abortable(
-    endpoint: str,
+def _open_abortable_connection(
     parsed_url: urllib.parse.ParseResult,
     *,
-    data: bytes,
-    headers: Dict[str, str],
     timeout: float,
     cancel_token: Optional[Any],
-) -> bytes:
-    """Direct http.client POST that closes & shuts down its socket immediately when CancelToken triggers."""
-    from advanced_analysis.core.flow import CancelledError
-
+) -> Tuple[http.client.HTTPConnection, Optional[int]]:
     host = parsed_url.hostname or "127.0.0.1"
     port = parsed_url.port or (443 if parsed_url.scheme == "https" else 80)
-    req_path = parsed_url.path or "/"
-    if parsed_url.query:
-        req_path = f"{req_path}?{parsed_url.query}"
-
-    conn: http.client.HTTPConnection
     if parsed_url.scheme == "https":
-        conn = http.client.HTTPSConnection(host, port, timeout=timeout)
+        conn: http.client.HTTPConnection = http.client.HTTPSConnection(host, port, timeout=timeout)
     else:
         conn = http.client.HTTPConnection(host, port, timeout=timeout)
 
@@ -503,6 +551,220 @@ def _direct_post_abortable(
     hook_id: Optional[int] = None
     if cancel_token is not None:
         hook_id = cancel_token.register_abort_hook(_abort_conn)
+    return conn, hook_id
+
+
+def _post_chat_completion_abortable(
+    endpoint: str,
+    parsed_url: urllib.parse.ParseResult,
+    *,
+    data: bytes,
+    headers: Dict[str, str],
+    timeout: float,
+    idle_timeout: float,
+    cancel_token: Optional[Any],
+) -> Dict[str, Any]:
+    """Stream SSE chat completions with generous TTFT timeout, post-token idle timeout, and CancelToken abort."""
+    from advanced_analysis.core.flow import CancelledError
+
+    req_path = parsed_url.path or "/"
+    if parsed_url.query:
+        req_path = f"{req_path}?{parsed_url.query}"
+    ttft_timeout = max(0.05, float(timeout))
+    chunk_idle = max(0.05, float(idle_timeout))
+    conn, hook_id = _open_abortable_connection(parsed_url, timeout=ttft_timeout, cancel_token=cancel_token)
+    phase = "connect"
+    active_limit = ttft_timeout
+
+    try:
+        conn.connect()
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
+        phase = "ttft"
+        conn.request("POST", req_path, body=data, headers=headers)
+        resp = conn.getresponse()
+        if resp.status >= 400:
+            body_bytes = resp.read()
+            raise urllib.error.HTTPError(
+                endpoint,
+                resp.status,
+                resp.reason,
+                resp.msg,
+                io.BytesIO(body_bytes),
+            )
+
+        ctype = (resp.getheader("Content-Type") or "").lower()
+        if "application/json" in ctype:
+            raw_bytes = resp.read()
+            if cancel_token is not None:
+                cancel_token.raise_if_cancelled()
+            return json.loads(raw_bytes.decode("utf-8"))
+
+        is_sse = "text/event-stream" in ctype
+        saw_first_token = False
+        content_parts: List[str] = []
+        reasoning_parts: List[str] = []
+        tool_calls_by_idx: Dict[int, Dict[str, Any]] = {}
+        finish_reason = ""
+        model_name = ""
+        usage: Dict[str, Any] = {}
+        timings: Dict[str, Any] = {}
+        raw_lines: List[bytes] = []
+
+        while True:
+            if cancel_token is not None:
+                cancel_token.raise_if_cancelled()
+            phase = "stream_idle" if saw_first_token else "ttft"
+            active_limit = chunk_idle if saw_first_token else ttft_timeout
+            sock = getattr(conn, "sock", None)
+            if sock is not None:
+                try:
+                    sock.settimeout(active_limit)
+                except OSError:
+                    pass
+            raw_line = resp.readline()
+            if not raw_line:
+                break
+            if cancel_token is not None:
+                cancel_token.raise_if_cancelled()
+            line_s = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+            if not is_sse and not raw_lines:
+                first_s = line_s.lstrip()
+                if first_s.startswith("data:") or first_s.startswith(":"):
+                    is_sse = True
+            if not is_sse:
+                raw_lines.append(raw_line)
+                continue
+            if not line_s or line_s.startswith(":") or not line_s.startswith("data:"):
+                continue
+            payload_str = line_s[5:].strip()
+            if not payload_str:
+                continue
+            if payload_str == "[DONE]":
+                break
+            try:
+                chunk = json.loads(payload_str)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(chunk, dict):
+                continue
+            if chunk.get("model"):
+                model_name = str(chunk["model"])
+            if isinstance(chunk.get("usage"), dict) and chunk["usage"]:
+                usage = dict(chunk["usage"])
+            if isinstance(chunk.get("timings"), dict) and chunk["timings"]:
+                timings = dict(chunk["timings"])
+            choices = chunk.get("choices") or []
+            if choices and isinstance(choices[0], dict):
+                c0 = choices[0]
+                if isinstance(c0.get("usage"), dict) and c0["usage"]:
+                    usage = dict(c0["usage"])
+                fr = c0.get("finish_reason")
+                if fr:
+                    finish_reason = str(fr)
+                    saw_first_token = True
+                delta = c0.get("delta")
+                if isinstance(delta, dict):
+                    c_txt = delta.get("content")
+                    if c_txt:
+                        content_parts.append(str(c_txt))
+                        saw_first_token = True
+                    r_txt = delta.get("reasoning_content") or delta.get("reasoning")
+                    if r_txt:
+                        reasoning_parts.append(str(r_txt))
+                        saw_first_token = True
+                    d_tcs = delta.get("tool_calls") or []
+                    if d_tcs:
+                        saw_first_token = True
+                    for tc in d_tcs:
+                        if not isinstance(tc, dict):
+                            continue
+                        idx = int(tc.get("index", 0))
+                        slot = tool_calls_by_idx.setdefault(
+                            idx,
+                            {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+                        )
+                        if tc.get("id"):
+                            slot["id"] = str(tc["id"])
+                        if tc.get("type"):
+                            slot["type"] = str(tc["type"])
+                        fn = tc.get("function")
+                        if isinstance(fn, dict):
+                            if fn.get("name"):
+                                slot["function"]["name"] += str(fn["name"])
+                            if fn.get("arguments") is not None:
+                                slot["function"]["arguments"] += str(fn["arguments"])
+                elif isinstance(c0.get("message"), dict):
+                    m0 = c0["message"]
+                    saw_first_token = True
+                    if m0.get("content"):
+                        content_parts.append(str(m0["content"]))
+                    if m0.get("reasoning_content"):
+                        reasoning_parts.append(str(m0["reasoning_content"]))
+                    for i_tc, tc in enumerate(m0.get("tool_calls") or []):
+                        if isinstance(tc, dict):
+                            tool_calls_by_idx[i_tc] = tc
+
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
+        if not is_sse:
+            return json.loads(b"".join(raw_lines).decode("utf-8"))
+        if not usage and timings:
+            p_n = int(timings.get("prompt_n", 0) or 0)
+            c_n = int(timings.get("predicted_n", 0) or 0)
+            if p_n or c_n:
+                usage = {"prompt_tokens": p_n, "completion_tokens": c_n, "total_tokens": p_n + c_n}
+        return {
+            "model": model_name,
+            "choices": [{
+                "finish_reason": finish_reason,
+                "message": {
+                    "role": "assistant",
+                    "content": "".join(content_parts),
+                    "reasoning_content": "".join(reasoning_parts),
+                    "tool_calls": [tool_calls_by_idx[k] for k in sorted(tool_calls_by_idx)],
+                },
+            }],
+            "usage": usage,
+            "streamed": True,
+        }
+    except CancelledError:
+        raise
+    except (TimeoutError, socket.timeout) as exc:
+        if cancel_token is not None and cancel_token.is_cancelled:
+            raise CancelledError(cancel_token.reason) from exc
+        raise LLMTimeoutError(f"LLM request timed out during {phase} ({active_limit:.1f}s): {exc}") from exc
+    except (OSError, http.client.HTTPException, ValueError) as exc:
+        if cancel_token is not None and cancel_token.is_cancelled:
+            raise CancelledError(cancel_token.reason) from exc
+        if _is_timeout_error(exc):
+            raise LLMTimeoutError(f"LLM request timed out during {phase} ({active_limit:.1f}s): {exc}") from exc
+        raise urllib.error.URLError(exc) from exc
+    finally:
+        if cancel_token is not None and hook_id is not None:
+            cancel_token.unregister_abort_hook(hook_id)
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _direct_post_abortable(
+    endpoint: str,
+    parsed_url: urllib.parse.ParseResult,
+    *,
+    data: bytes,
+    headers: Dict[str, str],
+    timeout: float,
+    cancel_token: Optional[Any],
+) -> bytes:
+    """Direct http.client POST that closes & shuts down its socket immediately when CancelToken triggers."""
+    from advanced_analysis.core.flow import CancelledError
+
+    req_path = parsed_url.path or "/"
+    if parsed_url.query:
+        req_path = f"{req_path}?{parsed_url.query}"
+    conn, hook_id = _open_abortable_connection(parsed_url, timeout=timeout, cancel_token=cancel_token)
 
     try:
         conn.connect()
@@ -524,9 +786,15 @@ def _direct_post_abortable(
         return body_bytes
     except CancelledError:
         raise
+    except (TimeoutError, socket.timeout) as exc:
+        if cancel_token is not None and cancel_token.is_cancelled:
+            raise CancelledError(cancel_token.reason) from exc
+        raise LLMTimeoutError(f"LLM request timed out after {timeout:.1f}s: {exc}") from exc
     except (OSError, http.client.HTTPException, ValueError) as exc:
         if cancel_token is not None and cancel_token.is_cancelled:
             raise CancelledError(cancel_token.reason) from exc
+        if _is_timeout_error(exc):
+            raise LLMTimeoutError(f"LLM request timed out after {timeout:.1f}s: {exc}") from exc
         raise urllib.error.URLError(exc) from exc
     finally:
         if cancel_token is not None and hook_id is not None:

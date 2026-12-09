@@ -7,7 +7,7 @@ import os
 import platform
 import shutil
 import tempfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Dict, Literal, Optional
 
@@ -160,6 +160,7 @@ class BackendConfig:
     tier2_api_key: Optional[str] = None
     api_key: str = "local"
     timeout_seconds: int = 180
+    idle_timeout_seconds: float = 120.0
     supports_vision: bool = True
     supports_tools: bool = True
 
@@ -190,6 +191,7 @@ class BackendConfig:
             tier2_api_key=tier2_key,
             api_key=os.environ.get("AA_API_KEY", "local"),
             timeout_seconds=int(os.environ.get("AA_TIMEOUT", "180")),
+            idle_timeout_seconds=float(os.environ.get("AA_IDLE_TIMEOUT", "120")),
         )
 
 
@@ -214,6 +216,32 @@ class EngineConfig:
     tier_budgets: Dict[int, Dict[str, float]] = field(default_factory=load_tier_budgets)
     skill_path: Path = Path(".agents/skills/advanced-analysis/SKILL.md")
     backend: BackendConfig = field(default_factory=BackendConfig.from_env)
+
+    def __post_init__(self) -> None:
+        self.apply_heavy_defaults()
+
+    def apply_heavy_defaults(self) -> None:
+        """Apply model-aware Tier 1 wall budget (900s) and socket TTFT (420s) when --heavy is active."""
+        if not self.heavy:
+            return
+        if not os.environ.get("AA_TIMEOUT", "").strip() and int(self.backend.timeout_seconds) == 180:
+            self.backend = replace(self.backend, timeout_seconds=420)
+        raw_tb = os.environ.get("AA_TIER_BUDGET", "").strip()
+        tier1_wall_overridden = False
+        if raw_tb:
+            try:
+                parsed = json.loads(raw_tb)
+                if isinstance(parsed, dict):
+                    t1 = parsed.get("1") or parsed.get(1)
+                    if isinstance(t1, dict) and "max_wall_s" in t1:
+                        tier1_wall_overridden = True
+            except (ValueError, TypeError):
+                pass
+        if not tier1_wall_overridden:
+            budgets = {k: dict(v) for k, v in self.tier_budgets.items()}
+            if 1 in budgets and float(budgets[1].get("max_wall_s", 0.0)) <= 420.0:
+                budgets[1]["max_wall_s"] = 900.0
+            self.tier_budgets = budgets
 
     def is_tier2_configured(self) -> bool:
         """Tier 2 requires --heavy, a dedicated Tier 2 backend, or a non-4B primary model."""

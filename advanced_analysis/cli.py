@@ -164,6 +164,10 @@ def format_stealth_output(out: Dict[str, Any]) -> str:
             f"Disclosure: stopped at node boundary ({budget.get('reason', 'budget exceeded')}); "
             f"skipped={budget.get('skipped_nodes', [])}"
         )
+    elif out.get("status") == "timeout":
+        parts.append(
+            f"Timeout: {budget.get('reason') or out.get('reason') or 'request timed out'}"
+        )
     ref = out.get("refiner") or {}
     if ref.get("unresolved_defects"):
         parts.append(f"Unresolved: {ref['unresolved_defects']}")
@@ -325,6 +329,7 @@ def _make_cfg(
         cfg.enable_axiom_breaker = True
     if builder_thinking:
         cfg.builder_enable_thinking = True
+    cfg.apply_heavy_defaults()
     return cfg
 
 
@@ -436,6 +441,8 @@ def execute_cli_resume(
     cfg = _cfg_from_args(args)
     use_adapter = adapter or OpenAICompatAdapter(cfg.backend)
     ticker = StepTicker(enabled=(not getattr(args, "quiet", False) and not getattr(args, "json", False)))
+    raw_tier = getattr(args, "tier", "auto")
+    tier_ov = int(raw_tier) if raw_tier in ("0", "1", "2") else None
     try:
         out = asyncio.run(
             resume_task(
@@ -446,6 +453,7 @@ def execute_cli_resume(
                 approve=args.approve,
                 answer=args.answer or None,
                 force=args.force,
+                tier_override=tier_ov,
                 on_event=ticker.handle,
             )
         )
@@ -549,6 +557,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_res = sub.add_parser("resume", help="Resume a checkpointed HITL pause.")
     p_res.add_argument("pause_id", help="Pause ID from .aa_state/checkpoints/")
+    p_res.add_argument("--tier", choices=("auto", "0", "1", "2"), default="auto", help="Optional tier override on resume.")
     p_res.add_argument("--approve", action="store_true", help="Approve pending ShellGuard command.")
     p_res.add_argument("--answer", default="", help="Clarifying answer for Circuit Breaker pauses.")
     p_res.add_argument("--force", action="store_true", help="Force resume even if workspace files changed.")

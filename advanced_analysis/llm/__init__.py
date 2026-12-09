@@ -2,6 +2,7 @@
 
 from advanced_analysis.llm.adapter import (
     ChatMessage,
+    LLMTimeoutError,
     ModelAdapter,
     ModelResponse,
     MockModelAdapter,
@@ -13,6 +14,7 @@ from advanced_analysis.llm.adapter import (
 
 __all__ = [
     "ChatMessage",
+    "LLMTimeoutError",
     "ModelAdapter",
     "ModelResponse",
     "MockModelAdapter",
