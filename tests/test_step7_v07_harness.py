@@ -453,6 +453,63 @@ class TestV07HarnessUpgrades(unittest.TestCase):
         self.assertIn("Reviewed only (not fact-checked)", html)
         self.assertIn("does not imply factual correctness on `reviewed_only` runs", readme)
 
+    def test_malformed_native_tool_args_do_not_crash_loop(self) -> None:
+        from advanced_analysis.reasoner.council import _parse_native_tool_args
+
+        self.assertEqual(_parse_native_tool_args(None), ({}, None))
+        self.assertEqual(_parse_native_tool_args("   "), ({}, None))
+        self.assertEqual(_parse_native_tool_args('{"path": "a.py",}'), ({"path": "a.py"}, None))
+        args, err = _parse_native_tool_args('{"path": "a.py", "content": "unterminated', finish_reason="length")
+        self.assertIsNone(args)
+        self.assertIn("truncated native tool arguments JSON", err or "")
+        args2, err2 = _parse_native_tool_args("[1, 2]")
+        self.assertIsNone(args2)
+        self.assertIn("non_dict", err2 or "")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "app.py").write_text("def add(a, b): return a - b\n", encoding="utf-8")
+            step_n = [0]
+
+            def resp_fn(msgs, kw):
+                sys_txt = msgs[0].content
+                if "Builder" in sys_txt:
+                    step_n[0] += 1
+                    if step_n[0] == 1:
+                        return ModelResponse(
+                            content="",
+                            finish_reason="length",
+                            tool_calls=[{
+                                "id": "tc_bad",
+                                "type": "function",
+                                "function": {
+                                    "name": "write_file",
+                                    "arguments": '{"path": "app.py", "content": "def add(a, b):\\n',
+                                },
+                            }],
+                        )
+                    if step_n[0] == 2:
+                        self.assertIn("truncated native tool arguments JSON", msgs[-1].content)
+                        return ModelResponse(
+                            content="",
+                            tool_calls=[{
+                                "id": "tc_ok",
+                                "type": "function",
+                                "function": {
+                                    "name": "write_file",
+                                    "arguments": json.dumps({"path": "app.py", "content": "def add(a, b): return a + b\n"}),
+                                },
+                            }],
+                        )
+                    return ModelResponse(content=json.dumps({"final": "Fixed app.py"}))
+                if "blind" in sys_txt.lower() or kw.get("response_format"):
+                    return ModelResponse(content=json.dumps({"passed": True, "defects": [], "missing_sensor": ""}))
+                return ModelResponse(content="ok")
+
+            res = asyncio.run(run_task("Fix add in app.py", root=root, adapter=MockModelAdapter(resp_fn), tier_override=1))
+            self.assertEqual(res["status"], "completed")
+            self.assertEqual((root / "app.py").read_text(encoding="utf-8"), "def add(a, b): return a + b\n")
+
 
 if __name__ == "__main__":
     unittest.main()

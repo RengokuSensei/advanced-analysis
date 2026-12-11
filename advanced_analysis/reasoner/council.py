@@ -153,6 +153,32 @@ def detect_malformed_tool_json(raw_content: str, *, finish_reason: str = "") -> 
     return None
 
 
+def _parse_native_tool_args(
+    raw_args: Any, *, finish_reason: str = ""
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Parse native tool-call arguments without crashing on truncated/malformed JSON."""
+    if raw_args is None:
+        return {}, None
+    if isinstance(raw_args, Mapping):
+        return dict(raw_args), None
+    if isinstance(raw_args, str):
+        stripped = raw_args.strip()
+        if not stripped:
+            return {}, None
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError:
+            parsed = extract_json_resilient(stripped)
+        if isinstance(parsed, dict):
+            return parsed, None
+        if parsed is not None:
+            return None, f"non_dict native tool arguments ({type(parsed).__name__})"
+        if finish_reason == "length":
+            return None, "truncated native tool arguments JSON (finish_reason=length)"
+        return None, "malformed native tool arguments JSON"
+    return None, f"non_dict native tool arguments ({type(raw_args).__name__})"
+
+
 def _is_valid_target_path(raw_path: str, root_res: Path) -> Optional[str]:
     if not raw_path:
         return None
@@ -710,20 +736,32 @@ async def _run_tool_loop(
         )
         runtime.check_cancelled()
 
+        t_name = ""
+        t_args: Optional[Dict[str, Any]] = None
+        malformed: Optional[str] = None
         if tool_calls:
             tc = tool_calls[0]
             fn = tc.get("function", {})
             t_name = str(fn.get("name", ""))
-            raw_args = fn.get("arguments", {})
-            t_args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args or {})
+            t_args, malformed = _parse_native_tool_args(
+                fn.get("arguments", {}), finish_reason=finish_reason
+            )
         elif isinstance(parsed_action, dict) and "tool" in parsed_action:
             t_name = str(parsed_action["tool"])
-            t_args = dict(parsed_action.get("args") or {})
+            raw_parsed_args = parsed_action.get("args")
+            if isinstance(raw_parsed_args, Mapping):
+                t_args = dict(raw_parsed_args)
+            elif raw_parsed_args is None:
+                t_args = {}
+            else:
+                malformed = f"non_dict tool args ({type(raw_parsed_args).__name__})"
         elif isinstance(parsed_action, dict) and "final" in parsed_action:
             final_answer = str(parsed_action["final"])
             break
         else:
             malformed = detect_malformed_tool_json(raw_content, finish_reason=finish_reason)
+
+        if t_args is None:
             can_retry_budget = True
             if reserve_calls > 0 and runtime.budget_snapshot_fn is not None:
                 _, _, rem_c = runtime.budget_snapshot_fn()
