@@ -1415,8 +1415,8 @@ class RefinerNode(Node):
 
     async def exec(self, prep_res: Dict[str, Any]) -> Dict[str, Any]:
         sys_prompt = (
-            "You are Refiner. Fix EVERY listed defect cleanly using read_file/line_edit/write_file. "
-            "Do not touch unrelated files."
+            "You are Refiner. Apply minimal, targeted residual edits to fix EVERY listed defect using "
+            "read_file/line_edit/write_file—do not rewrite working code from scratch, and do not touch unrelated files."
         )
         user_prompt = (
             f"TASK:\n{prep_res['task_text']}\n\n"

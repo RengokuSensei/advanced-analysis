@@ -1,10 +1,10 @@
 ---
 name: advanced-analysis
-description: "Environment-aware, domain-compiling multi-agent reasoning and execution engine (v7.0). Use for complex engineering, research, multimedia/video workflows, system administration, or frontier discovery where hidden frame conflicts, empirical verification, or cross-domain synthesis matter. Do not trigger for trivial single-step lookups."
+description: "Environment-aware, domain-compiling multi-agent reasoning and execution engine (v8.0). Use for complex engineering, research, multimedia/video workflows, system administration, or frontier discovery where hidden frame conflicts, empirical verification, or cross-domain synthesis matter. Do not trigger for trivial single-step lookups."
 compatibility: "Runs in Antigravity, OpenCode, Pi, Claude Code, or standalone via the ADVANCED ANALYSIS Python harness across Windows, Linux, Android (Termux), and Web/Cloud."
 ---
 
-# ADVANCED ANALYSIS (v7.0)
+# ADVANCED ANALYSIS (v8.0)
 
 ## 0. Prime Directive & The Two Realities
 
@@ -16,8 +16,9 @@ Produce the most **truthful, environment-adapted, and empirically verified** res
 ### Non-Negotiable Invariants
 1. **Truth:** Never claim a command, file edit, test, sub-agent, or source that did not run. Tag uncertain claims clearly (`Known`, `Verified`, `Inferred`, `Assumed`, `Hypothesis`, `Unknown`).
 2. **Environment First:** Before planning any OS, code, or media build, probe what actually exists on the host (OS, CPU/GPU/RAM, installed tools, files). Never plan around imaginary tools.
-3. **Two-Stage Reasoning (Small & Flagship Safe):** Keep free-form reasoning (`<thought>`) separate from strict structured tool/JSON emission so syntax constraints never choke reasoning depth.
-4. **Privilege & Safety:** Never bypass host hierarchy or run destructive system commands silently. Require explicit human confirmation before `sudo`, rooted Android `su`, or system-wide mutations.
+3. **Adaptive Thinking & Two-Stage Separation:** Keep free-form reasoning (`<thought>`) separate from strict tool/JSON emission. Keep deterministic/audit steps (`Scout`, `BlindInspector`) fast and non-thinking; reserve deep reasoning for contested frames or targeted fixes within wall/call budgets.
+4. **Verification-First:** On code/build tasks, run the minimal reproducing check or test suite *inside* the build loop before finishing—never ship unverified edits as complete.
+5. **Privilege & Safety:** Never bypass host hierarchy or run destructive system commands silently. Require explicit human confirmation before `sudo`, rooted Android `su`, or system-wide mutations.
 
 ---
 
@@ -82,9 +83,9 @@ Adopt **2–3 specialist lenses** for the task and ask: *What specific flaw woul
 
 1. **Scout (Environment & Reality):** Probe OS/hardware/tools/files first; separate `Verified` from `Unknown`.
 2. **Architect (Frame + $\Phi$ Gates):** Lock conflict boundary and executable kill-gates.
-3. **Builder (Multi-Turn Tool Loop):** Read, write, line-edit, run commands, and inspect outputs incrementally. On Tier 2 tasks, optionally generate $K=2\text{--}3$ structurally distinct candidates and select by real test/verifier pass.
+3. **Builder (Multi-Turn Tool Loop):** Read, write, line-edit, run commands, and run the minimal reproducing test before exiting. On Tier 2 tasks, optionally generate $K=2\text{--}3$ structurally distinct candidates and select by real test/verifier pass.
 4. **Blind Inspector (Zero-Context Audit):** Run in an isolated sub-agent / stateless call receiving **only** the task, kill-gates, raw artifact, and executed telemetry—**never** the Builder's reasoning trace.
-5. **Refiner & Mandatory Re-Verify:** Fix every concrete defect named by the Inspector, then **re-run** all affected kill-gate commands before shipping.
+5. **Residual Refiner & Mandatory Re-Verify:** Apply **minimal, targeted residual edits** against each concrete defect named by the Inspector (do not rewrite working code from scratch), then **re-run** all affected kill-gate commands before shipping.
 6. **Output Contract:** Deliver the verified result first, followed by material assumptions, what was actually executed vs. unverified, a 1-line boundary note (if §2 conflicted), and `[HYPOTHESIS]` + falsifying test (if Option 2 fired).
 
 *(See `references/benchmark_and_traces.md` for worked traces and evaluation notes.)*
