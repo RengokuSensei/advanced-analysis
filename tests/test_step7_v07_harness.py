@@ -510,6 +510,94 @@ class TestV07HarnessUpgrades(unittest.TestCase):
             self.assertEqual(res["status"], "completed")
             self.assertEqual((root / "app.py").read_text(encoding="utf-8"), "def add(a, b): return a + b\n")
 
+    def test_refiner_grace_after_inspector_defects_and_advisory_4b_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "app.py").write_text("def mul(a, b): return a + b\n", encoding="utf-8")
+            counts = {"builder": 0, "inspector": 0, "refiner": 0}
+
+            def resp_fn(msgs, kw):
+                sys_txt = msgs[0].content
+                if "Builder" in sys_txt:
+                    counts["builder"] += 1
+                    # Consume 5 calls so BlindInspector hits 6/6
+                    if counts["builder"] < 5:
+                        return ModelResponse(
+                            content="",
+                            tool_calls=[{
+                                "id": f"tc_b_{counts['builder']}",
+                                "type": "function",
+                                "function": {"name": "read_file", "arguments": json.dumps({"path": "app.py"})},
+                            }],
+                        )
+                    return ModelResponse(
+                        content="",
+                        tool_calls=[{
+                            "id": "tc_b_5",
+                            "type": "function",
+                            "function": {
+                                "name": "write_file",
+                                "arguments": json.dumps({"path": "app.py", "content": "def mul(a, b): return a + b\n"}),
+                            },
+                        }],
+                    )
+                if "blind" in sys_txt.lower() or kw.get("response_format"):
+                    counts["inspector"] += 1
+                    code = (root / "app.py").read_text(encoding="utf-8")
+                    if "a * b" in code:
+                        return ModelResponse(content=json.dumps({"passed": True, "defects": [], "missing_sensor": ""}))
+                    return ModelResponse(content=json.dumps({
+                        "passed": False,
+                        "defects": ["mul returns a + b instead of a * b"],
+                        "missing_sensor": "",
+                    }))
+                if "Refiner" in sys_txt:
+                    counts["refiner"] += 1
+                    if counts["refiner"] == 1:
+                        return ModelResponse(
+                            content="",
+                            tool_calls=[{
+                                "id": "tc_r_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "write_file",
+                                    "arguments": json.dumps({"path": "app.py", "content": "def mul(a, b): return a * b\n"}),
+                                },
+                            }],
+                        )
+                    return ModelResponse(content=json.dumps({"final": "Fixed mul in app.py"}))
+                return ModelResponse(content="ok")
+
+            cfg = EngineConfig(
+                tier_budgets={
+                    0: {"max_llm_calls": 1, "max_wall_s": 90.0},
+                    1: {"max_llm_calls": 6, "max_wall_s": 420.0},
+                    2: {"max_llm_calls": 15, "max_wall_s": 900.0},
+                }
+            )
+            res = asyncio.run(run_task("Fix mul in app.py", root=root, adapter=MockModelAdapter(resp_fn), config=cfg, tier_override=1))
+            self.assertEqual(counts["inspector"], 1)
+            self.assertEqual(counts["refiner"], 2)
+            self.assertEqual(res["status"], "completed")
+            self.assertEqual((root / "app.py").read_text(encoding="utf-8"), "def mul(a, b): return a * b\n")
+
+        with tempfile.TemporaryDirectory() as tmp2:
+            root2 = Path(tmp2)
+            seen_max_tokens: List[int] = []
+
+            def adv_resp(msgs, kw):
+                if "Builder" in msgs[0].content:
+                    seen_max_tokens.append(int(kw.get("max_tokens") or 0))
+                    return ModelResponse(content="1. Step one\n2. Step two\n3. Step three")
+                if "blind" in msgs[0].content.lower() or kw.get("response_format"):
+                    return ModelResponse(content=json.dumps({"passed": True, "defects": [], "missing_sensor": ""}))
+                return ModelResponse(content="ok")
+
+            cfg2 = EngineConfig(backend=BackendConfig(model="Jan-v3.5-4B"))
+            res2 = asyncio.run(run_task("Give a 3-step rollout plan", root=root2, adapter=MockModelAdapter(adv_resp), config=cfg2, tier_override=1))
+            self.assertEqual(res2["status"], "completed")
+            self.assertEqual(seen_max_tokens, [1536])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -14,7 +14,7 @@ import urllib.error
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from advanced_analysis.config import BackendConfig, EngineConfig
+from advanced_analysis.config import BackendConfig, EngineConfig, is_small_local_model
 from advanced_analysis.core import (
     ActionTermination,
     CancelToken,
@@ -646,9 +646,13 @@ async def _run_tool_loop(
 
     for step in range(max_steps):
         runtime.check_cancelled()
-        if reserve_calls > 0 and runtime.budget_snapshot_fn is not None:
-            _, _, rem_calls = runtime.budget_snapshot_fn()
-            if rem_calls <= reserve_calls:
+        rem_s: Optional[float] = None
+        if runtime.budget_snapshot_fn is not None:
+            _, rem_s, rem_calls = runtime.budget_snapshot_fn()
+            if rem_s <= 0.0:
+                await runtime.emit(role_name, "verify", detail="wall_budget_cutoff rem_s=0.0")
+                break
+            if reserve_calls > 0 and rem_calls <= reserve_calls:
                 reserved_stop = True
                 final_answer = final_answer or (
                     f"Stopped Builder turn to reserve {reserve_calls} LLM call slot(s) for BlindInspector/Refiner."
@@ -667,6 +671,11 @@ async def _run_tool_loop(
             ChatMessage(role="user", content=prompt_content, images=list(images)),
         ]
 
+        call_timeout_s: Optional[float] = None
+        if rem_s is not None:
+            cfg_timeout = float(getattr(getattr(adapter, "config", None), "timeout_seconds", 180.0))
+            call_timeout_s = min(cfg_timeout, max(1.0, rem_s))
+
         await runtime.emit(role_name, "llm_call", detail=f"step={step + 1}/{max_steps}")
         async with runtime.llm_slot():
             tool_calls: List[Dict[str, Any]] = []
@@ -674,14 +683,16 @@ async def _run_tool_loop(
             raw_content = ""
             finish_reason = ""
             if supports_tools:
-                resp = await adapter.acomplete(
+                coro = adapter.acomplete(
                     msgs,
                     model=model_override,
                     tools=active_schemas,
                     temperature=temperature,
                     max_tokens=max_tokens,
                     enable_thinking=enable_thinking,
+                    timeout_s=call_timeout_s,
                 )
+                resp = await (asyncio.wait_for(coro, timeout=max(1.0, rem_s)) if rem_s is not None else coro)
                 raw_content = resp.content
                 finish_reason = str(getattr(resp, "finish_reason", "") or "")
                 tin_step = int(resp.usage.get("prompt_tokens", 0))
@@ -703,12 +714,16 @@ async def _run_tool_loop(
                 if not tool_calls:
                     parsed_action = _parse_tool_or_final_from_text(resp.content)
             else:
-                parsed_action, raw_content, sb_resp = await adapter.atwo_stage_structured_call(
+                coro = adapter.atwo_stage_structured_call(
                     msgs,
                     model=model_override,
                     schema_description='{"tool": str, "args": dict} OR {"final": str}',
                     temperature=temperature,
                     stage_b_max_tokens=384,
+                    timeout_s=call_timeout_s,
+                )
+                parsed_action, raw_content, sb_resp = await (
+                    asyncio.wait_for(coro, timeout=max(1.0, rem_s)) if rem_s is not None else coro
                 )
                 finish_reason = str(getattr(sb_resp, "finish_reason", "") or "")
                 tin_step = int(sb_resp.usage.get("prompt_tokens", 0))
@@ -908,14 +923,26 @@ class BuilderNode(Node):
                 ChatMessage(role="system", content=sys_prompt),
                 ChatMessage(role="user", content=f"TASK:\n{prep_res['task_text']}{plan_note}"),
             ]
+            adv_max_tokens = 1536 if (is_small_local_model(self.config.backend.model) and not self.config.heavy) else 3072
+            adv_rem_s: Optional[float] = None
+            adv_timeout_s: Optional[float] = None
+            if self.runtime.budget_snapshot_fn is not None:
+                _, adv_rem_s, _ = self.runtime.budget_snapshot_fn()
+                adv_timeout_s = min(float(self.config.backend.timeout_seconds), max(1.0, adv_rem_s))
             await self.runtime.emit("Builder", "llm_call", detail="mode=advisory_single_shot")
             async with self.runtime.llm_slot():
-                resp = await self.runtime.adapter.acomplete(
+                adv_coro = self.runtime.adapter.acomplete(
                     adv_msgs,
                     tools=[],
                     temperature=0.1,
-                    max_tokens=3072,
+                    max_tokens=adv_max_tokens,
                     enable_thinking=self.config.builder_enable_thinking,
+                    timeout_s=adv_timeout_s,
+                )
+                resp = await (
+                    asyncio.wait_for(adv_coro, timeout=max(1.0, adv_rem_s))
+                    if adv_rem_s is not None
+                    else adv_coro
                 )
             tin_step = int(resp.usage.get("prompt_tokens", 0))
             tout_step = int(resp.usage.get("completion_tokens", 0))
@@ -1630,6 +1657,7 @@ async def _run_budgeted_flow(
     step = 0
     last_action = "default"
     active_node = [current.name if current else ""]
+    refiner_grace_cycles = 0
 
     def _snap() -> Tuple[float, float, int]:
         inflight = int(flow.runtime.in_flight_usage.get(active_node[0], {}).get("llm_calls", 0))
@@ -1659,6 +1687,22 @@ async def _run_budgeted_flow(
                 bldr_after = _unfreeze(store.view().namespace("builder"))
                 if bldr_after.get("approved_shell_exit_code") == 0:
                     allow_grace_node = True
+        if (
+            not allow_grace_node
+            and tracker.max_llm_calls >= 5
+            and tracker.llm_calls >= tracker.max_llm_calls
+            and tracker.processing_s() < tracker.max_wall_s
+        ):
+            if current.name == "Refiner" and refiner_grace_cycles == 0:
+                insp_ns = _unfreeze(store.view().namespace("inspector"))
+                if insp_ns.get("passed") is False and insp_ns.get("defects"):
+                    allow_grace_node = True
+                    refiner_grace_cycles = 1
+                    await flow.runtime.emit("Refiner", "verify", detail="refiner_grace_after_inspector_defects")
+            elif current.name == "BlindInspector" and refiner_grace_cycles == 1:
+                allow_grace_node = True
+                refiner_grace_cycles = 2
+                await flow.runtime.emit("BlindInspector", "verify", detail="inspector_grace_after_refiner")
 
         if (step > 0 or has_prior_budget) and not allow_grace_node:
             remaining = _remaining_pipeline_nodes(current.name, tracker.tier)
