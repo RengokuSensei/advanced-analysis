@@ -97,7 +97,7 @@ def _check_expected_hash(
     if exp is None:
         return "READ_REQUIRED: read_file must be called before editing an existing file."
     if exp != live_hash:
-        return f"STALE_FILE: expected hash {exp}, found {live_hash} on disk."
+        return f"STALE_FILE: expected hash {exp}, found {live_hash} on disk (omit expected_hash to use last read_file hash)."
     return None
 
 

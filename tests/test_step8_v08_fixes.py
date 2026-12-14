@@ -201,6 +201,70 @@ class TestV08Fixes(unittest.TestCase):
             self.assertEqual(out["verification_status"], "unverified")
             self.assertIn("Syntax checked only; workspace test suite was not executed", out["defects"])
 
+    def test_fuzzy_breaker_distinct_line_edits_and_refiner_usage_accounting(self) -> None:
+        from advanced_analysis.reasoner.tool_dispatch import FuzzyCallBreaker
+
+        brk = FuzzyCallBreaker()
+        # 3 distinct hunks within lines 1..15 of the same small file must NOT trip
+        for idx in range(3):
+            self.assertFalse(
+                brk.record_and_check(
+                    "line_edit",
+                    {
+                        "path": "small.py",
+                        "hunks": [{"start_line": 1, "end_line": 2, "target_block": f"x={idx}", "replacement": f"x={idx+1}"}],
+                    },
+                )
+            )
+        # 3 identical hunks within 4 calls MUST still trip
+        same_args = {
+            "path": "small.py",
+            "hunks": [{"start_line": 1, "end_line": 2, "target_block": "x=0", "replacement": "x=9"}],
+        }
+        self.assertFalse(brk.record_and_check("line_edit", same_args))
+        self.assertFalse(brk.record_and_check("line_edit", same_args))
+        self.assertTrue(brk.record_and_check("line_edit", same_args))
+
+        # Refiner _usage must be committed and billed accurately into BudgetTracker
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "app.py").write_text("def f(): return 1\n", encoding="utf-8")
+            ref_prompts = []
+
+            def resp(msgs, kw):
+                sys_txt = msgs[0].content
+                user_txt = msgs[-1].content
+                if "Builder" in sys_txt:
+                    return ModelResponse(content=json.dumps({"final": "Left app.py unchanged"}))
+                if "Extract and format" in sys_txt:
+                    return ModelResponse(content=user_txt)
+                if "CLEAN ISOLATED CONTEXT" in sys_txt or kw.get("response_format"):
+                    if "return 2" in (root / "app.py").read_text(encoding="utf-8"):
+                        return ModelResponse(content=json.dumps({"passed": True, "defects": [], "missing_sensor": ""}))
+                    return ModelResponse(content=json.dumps({"passed": False, "defects": ["Should return 2"], "missing_sensor": ""}))
+                if "Refiner" in sys_txt:
+                    ref_prompts.append(user_txt)
+                    if len(ref_prompts) == 1:
+                        return ModelResponse(
+                            content="Editing app.py",
+                            tool_calls=[{
+                                "id": "r1",
+                                "type": "function",
+                                "function": {"name": "write_file", "arguments": json.dumps({"path": "app.py", "content": "def f(): return 2\n"})},
+                            }],
+                        )
+                    return ModelResponse(content=json.dumps({"final": "Updated app.py"}))
+                return ModelResponse(content="ok")
+
+            out = asyncio.run(run_task("Change app.py to return 2", root=root, adapter=MockModelAdapter(resp), tier_override=1))
+            self.assertEqual(out["status"], "completed")
+            self.assertEqual(out["refiner"]["_usage"]["llm_calls"], 2)
+            ref_records = [nr for nr in out["budget"]["node_records"] if nr.get("node") == "Refiner"]
+            self.assertEqual(len(ref_records), 1)
+            self.assertEqual(ref_records[0]["llm_calls"], 2)
+            self.assertIn("PROBED FILES:", ref_prompts[0])
+            self.assertIn("def f(): return 1", ref_prompts[0])
+
 
 if __name__ == "__main__":
     unittest.main()

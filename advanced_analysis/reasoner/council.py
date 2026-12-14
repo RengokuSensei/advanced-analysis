@@ -1069,9 +1069,10 @@ class BuilderNode(Node):
             )
             sys_prompt = (
                 "You are Builder. Use the provided tools to inspect, edit, and verify workspace files. "
-                "CRITICAL: Files listed under probed_files are ALREADY read with their content_hash; "
-                "do NOT call read_file on probed_files — edit them directly on Step 1 using write_file or line_edit. "
-                f"Once your edit and verification succeed, stop and summarize concisely. {tool_hint}"
+                "CRITICAL: Files listed under probed_files are ALREADY read; do NOT call read_file on them "
+                "and do NOT call diagnostics() before editing (write_file/line_edit check syntax automatically). "
+                "Edit directly on Step 1 using write_file or line_edit (omit expected_hash when chaining edits), "
+                f"then run tests via run_shell before returning {{\"final\": ...}}. {tool_hint}"
             )
         explicit_targets = list(
             prep_res.get("prior_explicit_targets")
@@ -1485,9 +1486,16 @@ class RefinerNode(Node):
         pending_tool = pause_info.get("pending_tool") if isinstance(pause_info, dict) else None
         resuming_pause = isinstance(pending_tool, dict)
         pre_diags = dict(ref_ns.get("per_file_diagnostics") or bldr.get("per_file_diagnostics") or {})
+        probed_snapshots = {
+            k: str(v.get("content", ""))[:2000]
+            for k, v in dict(scout_ns.get("probed_files") or {}).items()
+            if isinstance(v, Mapping)
+        }
         return {
             "task_text": str(task_ns.get("task_text", "")),
             "artifact": str(ref_ns.get("final_answer") or bldr.get("artifact", "")),
+            "telemetry_snapshot": str(ref_ns.get("telemetry") or bldr.get("telemetry") or ""),
+            "probed_snapshots": probed_snapshots,
             "defects": list(insp.get("defects", ())),
             "refine_pass": max(1, int(ref_ns.get("refine_pass", 0))) if resuming_pause else (int(ref_ns.get("refine_pass", 0)) + 1),
             "pre_new_errors": _count_new_errors(pre_diags),
@@ -1504,21 +1512,36 @@ class RefinerNode(Node):
         }
 
     async def exec(self, prep_res: Dict[str, Any]) -> Dict[str, Any]:
-        if prep_res.get("tests_required"):
+        defects = list(prep_res.get("defects") or ())
+        only_missing_tests = (
+            bool(defects)
+            and all("workspace test suite was not executed" in str(d) or "cutoff stub" in str(d) for d in defects)
+        )
+        if prep_res.get("tests_required") and only_missing_tests:
             sys_prompt = (
-                "You are Refiner. Fix EVERY listed defect cleanly using read_file/line_edit/write_file, "
-                "then run the workspace test command via run_shell to verify your fix before returning {\"final\": ...}. "
-                "Do not touch unrelated files."
+                "You are Refiner. Do NOT call diagnostics() or read_file() on files already shown below, and do NOT "
+                "rewrite working code unnecessarily. Immediately run the workspace test command via run_shell on Step 1; "
+                "only edit a file if a test fails, then re-run run_shell before returning {\"final\": ...}."
+            )
+        elif prep_res.get("tests_required"):
+            sys_prompt = (
+                "You are Refiner. Fix EVERY listed defect with minimal targeted edits (omit expected_hash; do NOT call "
+                "diagnostics() or re-read files already shown below), then run the workspace test command via run_shell "
+                "to verify your fix before returning {\"final\": ...}. Do not touch unrelated files."
             )
         else:
             sys_prompt = (
                 "You are Refiner. Fix EVERY listed defect cleanly using read_file/line_edit/write_file. "
                 "Do not touch unrelated files."
             )
+        telemetry_snap = str(prep_res.get("telemetry_snapshot") or "")[:4000]
+        probed_json = json.dumps(prep_res.get("probed_snapshots") or {}, indent=2)[:3500]
         user_prompt = (
             f"TASK:\n{prep_res['task_text']}\n\n"
             f"CURRENT ARTIFACT:\n{prep_res['artifact']}\n\n"
-            f"DEFECTS TO FIX:\n{json.dumps(prep_res['defects'], indent=2)}"
+            f"DEFECTS TO FIX:\n{json.dumps(defects, indent=2)}\n\n"
+            f"CURRENT TELEMETRY & EDITED FILES:\n{telemetry_snap}\n\n"
+            f"PROBED FILES:\n{probed_json}"
         )
         exclude_search = (not prep_res.get("ws_truncated", False)) and (len(prep_res.get("scout_ws_files") or ()) <= 25)
         active_schemas = get_scoped_tool_schemas(exclude_search=exclude_search)
@@ -1538,6 +1561,7 @@ class RefinerNode(Node):
                 session=self.session,
                 tool_schemas=active_schemas,
                 supports_tools=self.config.backend.supports_tools if self.config else True,
+                max_tokens=1536 if (self.config and is_small_local_model(self.config.backend.model) and not self.config.heavy) else 3072,
                 prior_records=prep_res.get("prior_records") or (),
                 pending_tool=prep_res.get("pending_tool"),
                 grace_approved_shell_no_llm=grace_no_llm,
@@ -1649,6 +1673,7 @@ class RefinerNode(Node):
             "refiner_ran_shell": bool(exec_res.get("refiner_ran_shell", False)),
             "pause_info": exec_res.get("pause_info"),
             "approved_shell_exit_code": exec_res.get("approved_shell_exit_code"),
+            "_usage": exec_res["_usage"],
             "unresolved_defects": unresolved if (exec_res["refine_pass"] >= 2 or exec_res["regression_reverted"] or exec_res.get("mutation_unchanged") or bool(leaked_tool)) else [],
         }))
         if exec_res.get("pause_info"):
@@ -1859,10 +1884,13 @@ async def _run_budgeted_flow(
                     allow_grace_node = True
                     refiner_grace_cycles = 1
                     await flow.runtime.emit("Refiner", "verify", detail="refiner_grace_after_inspector_defects")
-            elif current.name == "BlindInspector" and refiner_grace_cycles == 1:
-                allow_grace_node = True
-                refiner_grace_cycles = 2
-                await flow.runtime.emit("BlindInspector", "verify", detail="inspector_grace_after_refiner")
+            elif current.name == "BlindInspector" and refiner_grace_cycles < 2:
+                ref_ns = _unfreeze(store.view().namespace("refiner"))
+                insp_ns = _unfreeze(store.view().namespace("inspector"))
+                if int(ref_ns.get("refine_pass", 0)) >= 1 and not bool(insp_ns.get("post_refiner_inspected", False)):
+                    allow_grace_node = True
+                    refiner_grace_cycles = 2
+                    await flow.runtime.emit("BlindInspector", "verify", detail="inspector_grace_after_refiner")
 
         if (step > 0 or has_prior_budget) and not allow_grace_node:
             remaining = _remaining_pipeline_nodes(current.name, tracker.tier)

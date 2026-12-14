@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -52,7 +53,10 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
                 "type": "object",
                 "properties": {
                     "path": {"type": "string"},
-                    "expected_hash": {"type": "string"},
+                    "expected_hash": {
+                        "type": "string",
+                        "description": "Optional latest 12-char content_hash; omit when chaining edits.",
+                    },
                     "hunks": {
                         "type": "array",
                         "items": {
@@ -81,7 +85,10 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
                 "properties": {
                     "path": {"type": "string"},
                     "content": {"type": "string"},
-                    "expected_hash": {"type": "string"},
+                    "expected_hash": {
+                        "type": "string",
+                        "description": "Optional latest 12-char content_hash; omit when chaining edits.",
+                    },
                 },
                 "required": ["path", "content"],
             },
@@ -203,11 +210,13 @@ class FuzzyCallBreaker:
             hunks = args.get("hunks") or []
             starts = [int(h.get("start_line", 1)) for h in hunks if isinstance(h, dict)]
             ends = [int(h.get("end_line", 1)) for h in hunks if isinstance(h, dict)]
+            hunk_sig = hashlib.sha256(json.dumps(hunks, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:12]
             return (
                 "line_edit",
                 p,
                 (min(starts) // 20) if starts else 0,
                 (max(ends) // 20) if ends else 0,
+                hunk_sig,
             )
         return (tool_name, json.dumps(args, sort_keys=True, default=str))
 
@@ -263,6 +272,8 @@ def compact_tool_summary(tool_name: str, res: ToolResult) -> str:
     if res.ok and isinstance(res.data, dict):
         if "path" in res.data:
             summary = str(res.data["path"])
+            if res.data.get("content_hash"):
+                summary += f" (hash={res.data['content_hash']})"
             if res.data.get("note"):
                 summary += f" [{res.data['note']}]"
             if res.data.get("syntax_error"):
