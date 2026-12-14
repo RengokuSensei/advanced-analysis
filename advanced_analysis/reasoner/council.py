@@ -26,6 +26,7 @@ from advanced_analysis.core import (
     ProgressEvent,
     RuntimeContext,
     SharedStore,
+    build_fresh_inspector_messages,
 )
 from advanced_analysis.core.store import ContextView, unfreeze_readonly
 from advanced_analysis.llm.adapter import (
@@ -122,6 +123,10 @@ TOOL_JSON_LEAK_RE = re.compile(
     r'"tool"\s*:\s*"(?:read_file|line_edit|write_file|search_files|run_shell|diagnostics|media_probe|extract_contact_sheet)")',
     re.IGNORECASE | re.MULTILINE,
 )
+EXPLANATORY_PREFIX_RE = re.compile(
+    r"^\s*(?:explain|how\s+(?:to|do|should|can|would)|compare|contrast|recommend|suggest|outline|summarize|describe|what\s+is|why\s+(?:does|is|do))\b",
+    re.IGNORECASE,
+)
 
 
 def is_advisory_no_mutation_task(task_text: str, scout: Mapping[str, Any]) -> bool:
@@ -130,6 +135,14 @@ def is_advisory_no_mutation_task(task_text: str, scout: Mapping[str, Any]) -> bo
         return False
     if FILE_HINT_RE.search(task_text) or PATH_HINT_RE.search(task_text) or BACKTICK_CODE_RE.search(task_text):
         return False
+    ws_files = scout.get("workspace_files") or ()
+    if (
+        not ws_files
+        and not scout.get("workspace_truncated", False)
+        and EXPLANATORY_PREFIX_RE.search(task_text)
+        and not TEST_REQUEST_RE.search(task_text)
+    ):
+        return True
     if MUTATION_OR_CODE_RE.search(task_text):
         return False
     return bool(ADVISORY_KEYWORDS_RE.search(task_text))
@@ -867,6 +880,65 @@ async def _collect_per_file_diagnostics(session: ToolSession) -> Dict[str, Any]:
 _unfreeze = unfreeze_readonly
 
 
+def _collect_touched_file_snapshots(
+    root: Path,
+    touched_files: Sequence[str],
+    *,
+    max_files: int = 4,
+    max_chars_per_file: int = 3500,
+) -> Dict[str, str]:
+    """Read concise current disk contents of touched non-media files for zero-context inspection."""
+    snapshots: Dict[str, str] = {}
+    root_res = root.resolve()
+    for rel in touched_files:
+        if len(snapshots) >= max_files:
+            break
+        cand = (root_res / rel).resolve()
+        try:
+            cand.relative_to(root_res)
+        except ValueError:
+            continue
+        if not cand.is_file() or cand.suffix.lower() in MEDIA_EXTS:
+            continue
+        try:
+            txt = cand.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if len(txt) > max_chars_per_file:
+            txt = txt[:max_chars_per_file] + "\n... [truncated]"
+        snapshots[str(rel)] = txt
+    return snapshots
+
+
+def _build_inspector_telemetry(
+    session: ToolSession,
+    *,
+    per_file_diagnostics: Dict[str, Any],
+    behavioral_checks: Sequence[Dict[str, Any]],
+    records: Sequence[Dict[str, Any]],
+    touched_files: Sequence[str],
+) -> str:
+    """Assemble sanitized telemetry (diagnostics, behavioral checks, shell runs, file snapshots) without reasoning."""
+    shell_execs = [
+        {
+            "command": (r.get("args") or {}).get("command") or " ".join((r.get("args") or {}).get("argv") or []),
+            "summary": r.get("compact", ""),
+            "result": r.get("full", "")[:600],
+        }
+        for r in (records or ())
+        if isinstance(r, dict) and r.get("tool") == "run_shell"
+    ]
+    payload: Dict[str, Any] = _unfreeze({"per_file_diagnostics": per_file_diagnostics})
+    if behavioral_checks:
+        payload["behavioral_checks"] = _unfreeze(behavioral_checks)
+    if shell_execs:
+        payload["shell_executions"] = _unfreeze(shell_execs)
+    file_snapshots = _collect_touched_file_snapshots(session.root, touched_files)
+    if file_snapshots:
+        payload["edited_file_contents"] = file_snapshots
+    return json.dumps(payload, indent=2)
+
+
 class BuilderNode(Node):
     """Bounded multi-turn tool loop producing edits/artifacts and per-file diagnostics."""
 
@@ -1131,21 +1203,13 @@ class BuilderNode(Node):
         # Keep builder_tool_history isolated from BlindInspectorNode via key allow/deny
         touched = list(self.session.touched_files)
         artifact = exec_res["final_answer"] or f"Edited files: {touched}"
-        shell_execs = [
-            {
-                "command": (r.get("args") or {}).get("command") or " ".join((r.get("args") or {}).get("argv") or []),
-                "summary": r.get("compact", ""),
-                "result": r.get("full", "")[:600],
-            }
-            for r in (exec_res.get("records") or ())
-            if isinstance(r, dict) and r.get("tool") == "run_shell"
-        ]
-        telemetry_payload: Dict[str, Any] = _unfreeze({"per_file_diagnostics": exec_res["per_file_diagnostics"]})
-        if exec_res.get("behavioral_checks"):
-            telemetry_payload["behavioral_checks"] = _unfreeze(exec_res["behavioral_checks"])
-        if shell_execs:
-            telemetry_payload["shell_executions"] = _unfreeze(shell_execs)
-        telemetry_summary = json.dumps(telemetry_payload, indent=2)
+        telemetry_summary = _build_inspector_telemetry(
+            self.session,
+            per_file_diagnostics=exec_res["per_file_diagnostics"],
+            behavioral_checks=exec_res.get("behavioral_checks") or (),
+            records=exec_res.get("records") or (),
+            touched_files=touched,
+        )
         plan_phi = prep_res.get("plan", {}).get("phi_spec", {})
         gates = [g.get("name", "") for g in plan_phi.get("kill_gates", [])] if isinstance(plan_phi, dict) else []
         await commit(_unfreeze({
@@ -1199,23 +1263,33 @@ class BlindInspectorNode(InspectorNode):
         self.config = config
 
     async def prep(self, view: ContextView) -> Dict[str, Any]:
-        msgs = self.build_messages(view)
         mat = _unfreeze(view.materialize())
         ref_ns = _unfreeze(view.namespace("refiner"))
         bldr_ns = _unfreeze(view.namespace("builder"))
         active_ns = ref_ns if ref_ns else bldr_ns
+        requirements = str(bldr_ns.get("requirements") or mat.get("requirements") or "")
+        kill_gates = list(bldr_ns.get("kill_gates") or mat.get("kill_gates") or ())
+        artifact = str(active_ns.get("final_answer") or active_ns.get("artifact") or mat.get("artifact", ""))
+        telemetry = str(active_ns.get("telemetry") or mat.get("telemetry") or "")
+        msgs = build_fresh_inspector_messages(
+            requirements=requirements,
+            kill_gates=kill_gates,
+            artifact=artifact,
+            telemetry=telemetry,
+        )
         return {
             "messages": [{"role": m.role, "content": m.content} for m in msgs],
-            "requirements": str(bldr_ns.get("requirements") or mat.get("requirements") or ""),
+            "requirements": requirements,
             "per_file_diagnostics": active_ns.get("per_file_diagnostics") or mat.get("per_file_diagnostics", {}),
             "behavioral_checks": list(active_ns.get("behavioral_checks") or mat.get("behavioral_checks") or []),
             "tier": int(mat.get("tier", 1)),
-            "artifact": str(active_ns.get("final_answer") or active_ns.get("artifact") or mat.get("artifact", "")),
+            "artifact": artifact,
             "advisory_no_mutation": bool(bldr_ns.get("advisory_no_mutation", mat.get("advisory_no_mutation", False))),
             "tests_required": bool(bldr_ns.get("tests_required", mat.get("tests_required", False))),
             "mutation_expected": bool(bldr_ns.get("mutation_expected", mat.get("mutation_expected", False))),
             "mutation_unchanged": bool(active_ns.get("mutation_unchanged", mat.get("mutation_unchanged", False))),
             "untouched_targets": list(active_ns.get("untouched_targets") or mat.get("untouched_targets") or []),
+            "post_refiner_inspected": bool(ref_ns),
         }
 
     async def exec(self, prep_res: Dict[str, Any]) -> Dict[str, Any]:
@@ -1236,7 +1310,11 @@ class BlindInspectorNode(InspectorNode):
 
         budgets = self.config.stage_a_budgets if self.config else {}
         if use_fast:
-            fast_suffix = '\nReturn ONLY valid JSON: {"passed": bool, "defects": [str], "missing_sensor": str}.'
+            fast_suffix = (
+                "\nAudit `edited_file_contents` and `shell_executions` against EVERY requirement and edge case in the prompt. "
+                "Do NOT rubber-stamp passing tests if `edited_file_contents` violates or omits a requirement. "
+                'Return ONLY valid JSON: {"passed": bool, "defects": [str], "missing_sensor": str}.'
+            )
             if msgs and msgs[0].role == "system":
                 fast_msgs = [ChatMessage(role="system", content=msgs[0].content + fast_suffix)] + list(msgs[1:])
             else:
@@ -1361,6 +1439,7 @@ class BlindInspectorNode(InspectorNode):
             "defects": defects,
             "missing_sensor": str(audit.get("missing_sensor", "")),
             "inspector_mode": mode_used,
+            "post_refiner_inspected": bool(prep_res.get("post_refiner_inspected", False)),
             "verification_status": (
                 "unverified"
                 if not final_pass
@@ -1400,29 +1479,53 @@ class RefinerNode(Node):
         insp = _unfreeze(view.namespace("inspector"))
         bldr = _unfreeze(view.namespace("builder"))
         ref_ns = _unfreeze(view.namespace("refiner"))
+        task_ns = _unfreeze(view.namespace("task"))
+        scout_ns = _unfreeze(view.namespace("scout"))
+        pause_info = _unfreeze(ref_ns.get("pause_info") or {})
+        pending_tool = pause_info.get("pending_tool") if isinstance(pause_info, dict) else None
+        resuming_pause = isinstance(pending_tool, dict)
         pre_diags = dict(ref_ns.get("per_file_diagnostics") or bldr.get("per_file_diagnostics") or {})
         return {
-            "task_text": str(view.namespace("task").get("task_text", "")),
+            "task_text": str(task_ns.get("task_text", "")),
             "artifact": str(ref_ns.get("final_answer") or bldr.get("artifact", "")),
             "defects": list(insp.get("defects", ())),
-            "refine_pass": int(ref_ns.get("refine_pass", 0)) + 1,
+            "refine_pass": max(1, int(ref_ns.get("refine_pass", 0))) if resuming_pause else (int(ref_ns.get("refine_pass", 0)) + 1),
             "pre_new_errors": _count_new_errors(pre_diags),
             "mutation_expected": bool(bldr.get("mutation_expected", False)),
+            "tests_required": bool(bldr.get("tests_required", False)),
             "target_candidates": list(bldr.get("target_candidates") or []),
             "explicit_targets": list(bldr.get("explicit_targets") or []),
             "pre_target_hashes": dict(bldr.get("pre_target_hashes") or {}),
+            "prior_records": _unfreeze(ref_ns.get("builder_tool_history", ())) if resuming_pause else [],
+            "pending_tool": pending_tool if resuming_pause else None,
+            "approved_shell_resume": bool(task_ns.get("approved_shell_resume", False)),
+            "scout_ws_files": list(scout_ns.get("workspace_files") or ()),
+            "ws_truncated": bool(scout_ns.get("workspace_truncated", False)),
         }
 
     async def exec(self, prep_res: Dict[str, Any]) -> Dict[str, Any]:
-        sys_prompt = (
-            "You are Refiner. Fix EVERY listed defect cleanly using read_file/line_edit/write_file. "
-            "Do not touch unrelated files."
-        )
+        if prep_res.get("tests_required"):
+            sys_prompt = (
+                "You are Refiner. Fix EVERY listed defect cleanly using read_file/line_edit/write_file, "
+                "then run the workspace test command via run_shell to verify your fix before returning {\"final\": ...}. "
+                "Do not touch unrelated files."
+            )
+        else:
+            sys_prompt = (
+                "You are Refiner. Fix EVERY listed defect cleanly using read_file/line_edit/write_file. "
+                "Do not touch unrelated files."
+            )
         user_prompt = (
             f"TASK:\n{prep_res['task_text']}\n\n"
             f"CURRENT ARTIFACT:\n{prep_res['artifact']}\n\n"
             f"DEFECTS TO FIX:\n{json.dumps(prep_res['defects'], indent=2)}"
         )
+        exclude_search = (not prep_res.get("ws_truncated", False)) and (len(prep_res.get("scout_ws_files") or ()) <= 25)
+        active_schemas = get_scoped_tool_schemas(exclude_search=exclude_search)
+        rem_s_now: Optional[float] = None
+        if self.runtime.budget_snapshot_fn is not None:
+            _, rem_s_now, _ = self.runtime.budget_snapshot_fn()
+        grace_no_llm = bool(prep_res.get("approved_shell_resume")) and (rem_s_now is not None and rem_s_now <= 0.0)
         refiner_tx_id = self.session.audit.new_tx_id("ref") if self.session.audit else ""
         self.session.active_tx_id = refiner_tx_id or None
         try:
@@ -1430,10 +1533,14 @@ class RefinerNode(Node):
                 role_name="Refiner",
                 system_prompt=sys_prompt,
                 user_prompt=user_prompt,
-                max_steps=4,
+                max_steps=5 if prep_res.get("tests_required") else 4,
                 runtime=self.runtime,
                 session=self.session,
+                tool_schemas=active_schemas,
                 supports_tools=self.config.backend.supports_tools if self.config else True,
+                prior_records=prep_res.get("prior_records") or (),
+                pending_tool=prep_res.get("pending_tool"),
+                grace_approved_shell_no_llm=grace_no_llm,
             )
         finally:
             self.session.active_tx_id = None
@@ -1442,7 +1549,12 @@ class RefinerNode(Node):
         per_file_diags = await _collect_per_file_diagnostics(self.session)
         post_new_errors = _count_new_errors(per_file_diags)
         regression_reverted = False
-        if post_new_errors > prep_res["pre_new_errors"] and refiner_tx_id and self.session.audit is not None:
+        if (
+            not loop_res.get("pause_info")
+            and post_new_errors > prep_res["pre_new_errors"]
+            and refiner_tx_id
+            and self.session.audit is not None
+        ):
             undo_res = self.session.audit.undo(refiner_tx_id, force=True)
             if undo_res.ok:
                 regression_reverted = True
@@ -1461,6 +1573,17 @@ class RefinerNode(Node):
             for d in per_file_diags.values()
             if isinstance(d, dict)
         )
+        records = loop_res.get("records") or ()
+        refiner_edited = any(
+            isinstance(r, dict)
+            and r.get("tool") in ("write_file", "line_edit")
+            and '"ok": true' in str(r.get("full", "")).lower()
+            for r in records
+        )
+        refiner_ran_shell = any(
+            isinstance(r, dict) and r.get("tool") == "run_shell"
+            for r in records
+        )
         await self.runtime.emit(
             self.name,
             "verify",
@@ -1474,10 +1597,14 @@ class RefinerNode(Node):
             "regression_reverted": regression_reverted,
             "per_file_diagnostics": per_file_diags,
             "behavioral_checks": _unfreeze(self.session.behavioral_checks),
+            "touched_files": list(self.session.touched_files),
+            "edited_baselines": dict(self.session.edited_baselines),
             "class1_failed": class1_failed,
             "refine_pass": prep_res["refine_pass"],
             "untouched_targets": untouched_targets,
             "mutation_unchanged": mutation_unchanged,
+            "refiner_edited": refiner_edited,
+            "refiner_ran_shell": refiner_ran_shell,
         }
 
     async def post(self, commit, prep_res, exec_res) -> str:
@@ -1495,22 +1622,41 @@ class RefinerNode(Node):
         leaked_tool = detect_malformed_tool_json(final_ans)
         if leaked_tool:
             unresolved.append(f"Unexecuted tool-call JSON leaked into final output ({leaked_tool}).")
+        touched = list(exec_res.get("touched_files") or self.session.touched_files)
+        telemetry_summary = _build_inspector_telemetry(
+            self.session,
+            per_file_diagnostics=exec_res["per_file_diagnostics"],
+            behavioral_checks=exec_res.get("behavioral_checks") or (),
+            records=exec_res.get("records") or (),
+            touched_files=touched,
+        )
         await commit(_unfreeze({
             "refine_pass": exec_res["refine_pass"],
             "refiner_tx_id": exec_res["refiner_tx_id"],
             "regression_reverted": exec_res["regression_reverted"],
             "final_answer": final_ans,
+            "artifact": final_ans,
+            "telemetry": telemetry_summary,
             "per_file_diagnostics": exec_res["per_file_diagnostics"],
             "behavioral_checks": exec_res.get("behavioral_checks", []),
+            "touched_files": touched,
+            "edited_baselines": dict(exec_res.get("edited_baselines") or self.session.edited_baselines),
+            "builder_tool_history": exec_res.get("records") or [],
             "class1_failed": exec_res["class1_failed"],
             "untouched_targets": exec_res.get("untouched_targets", []),
             "mutation_unchanged": exec_res.get("mutation_unchanged", False),
+            "refiner_edited": bool(exec_res.get("refiner_edited", False)),
+            "refiner_ran_shell": bool(exec_res.get("refiner_ran_shell", False)),
+            "pause_info": exec_res.get("pause_info"),
+            "approved_shell_exit_code": exec_res.get("approved_shell_exit_code"),
             "unresolved_defects": unresolved if (exec_res["refine_pass"] >= 2 or exec_res["regression_reverted"] or exec_res.get("mutation_unchanged") or bool(leaked_tool)) else [],
         }))
+        if exec_res.get("pause_info"):
+            return "paused"
         if exec_res["regression_reverted"]:
             return "done"
-        # Cap at 1 refinement pass; allow pass 2 ONLY if a Class-1 executable check still fails
-        if exec_res["class1_failed"] and exec_res["refine_pass"] < 2:
+        made_progress = bool(exec_res.get("refiner_edited") or exec_res.get("refiner_ran_shell"))
+        if exec_res["refine_pass"] < 2 and (exec_res["class1_failed"] or made_progress):
             return "re_inspect"
         return "done"
 
@@ -1605,6 +1751,7 @@ def _save_checkpoint_pause(
     ns = state.get("namespaces", {})
     scout_probed = list(ns.get("scout", {}).get("probed_files", {}).keys())
     bldr = ns.get("builder", {})
+    ref = ns.get("refiner", {})
     tracked_abs = session.tracker.paths()
     tracked_rel: List[str] = []
     for ap in tracked_abs:
@@ -1613,7 +1760,11 @@ def _save_checkpoint_pause(
         except ValueError:
             pass
     tracked_paths = list(dict.fromkeys(
-        scout_probed + tracked_rel + session.touched_files + list(bldr.get("touched_files", ()))
+        scout_probed
+        + tracked_rel
+        + session.touched_files
+        + list(bldr.get("touched_files", ()))
+        + list(ref.get("touched_files", ()))
     ))
     pause = PauseRequest(
         pause_id=new_pause_id(),
@@ -1657,7 +1808,14 @@ async def _run_budgeted_flow(
     step = 0
     last_action = "default"
     active_node = [current.name if current else ""]
-    refiner_grace_cycles = 0
+    refiner_grace_cycles = int(budget_ns.get("refiner_grace_cycles", 0))
+
+    def _budget_commit() -> Dict[str, Any]:
+        return {
+            **tracker.state_dict(),
+            "completed_nodes": completed,
+            "refiner_grace_cycles": refiner_grace_cycles,
+        }
 
     def _snap() -> Tuple[float, float, int]:
         inflight = int(flow.runtime.in_flight_usage.get(active_node[0], {}).get("llm_calls", 0))
@@ -1670,7 +1828,7 @@ async def _run_budgeted_flow(
         active_node[0] = current.name
         stop, reason = flow.termination.should_stop(step, last_action, store.view())
         if stop:
-            await store.commit("budget", {**tracker.state_dict(), "completed_nodes": completed})
+            await store.commit("budget", _budget_commit())
             return last_action, reason, None, tracker
 
         # Dynamically sync tracker tier once Gate classifies it
@@ -1681,11 +1839,13 @@ async def _run_budgeted_flow(
         approved_shell_resume = bool(store.view().namespace("task").get("approved_shell_resume", False))
         allow_grace_node = False
         if approved_shell_resume:
-            if step == 0 and current.name == "Builder":
+            if step == 0 and current.name in ("Builder", "Refiner"):
                 allow_grace_node = True
             elif current.name == "BlindInspector":
+                ref_after = _unfreeze(store.view().namespace("refiner"))
                 bldr_after = _unfreeze(store.view().namespace("builder"))
-                if bldr_after.get("approved_shell_exit_code") == 0:
+                active_after = ref_after if ref_after else bldr_after
+                if active_after.get("approved_shell_exit_code") == 0:
                     allow_grace_node = True
         if (
             not allow_grace_node
@@ -1715,7 +1875,7 @@ async def _run_budgeted_flow(
                     "abort",
                     detail=str((disclosure or {}).get("reason", "budget_exceeded")),
                 )
-                await store.commit("budget", {**tracker.state_dict(), "completed_nodes": completed})
+                await store.commit("budget", _budget_commit())
                 return last_action, "budget_exceeded", disclosure, tracker
 
         await flow.runtime.emit(current.name, "enter", detail=f"step={step + 1}")
@@ -1877,7 +2037,7 @@ async def _run_budgeted_flow(
             stage_a_cap=stage_cap,
         )
         flow.runtime.in_flight_usage.pop(current.name, None)
-        await store.commit("budget", {**tracker.state_dict(), "completed_nodes": completed})
+        await store.commit("budget", _budget_commit())
         if last_action == "paused":
             await flow.runtime.emit(current.name, "pause", detail="checkpointed for HITL", tokens_in=t_in, tokens_out=t_out)
         await flow.runtime.emit(current.name, "exit", detail=f"action={last_action}", tokens_in=t_in, tokens_out=t_out)
@@ -1885,7 +2045,7 @@ async def _run_budgeted_flow(
         step += 1
         current = current.edges.get(last_action)
 
-    await store.commit("budget", {**tracker.state_dict(), "completed_nodes": completed})
+    await store.commit("budget", _budget_commit())
     return last_action, "end_of_graph", None, tracker
 
 
@@ -1910,8 +2070,14 @@ def _extract_final_outcome(
     ref = ns.get("refiner", {})
     task_ns = ns.get("task", {})
 
-    active_pause = plan.get("pause_info") if (last_action == "paused" and plan.get("pause_info")) else (
-        bldr.get("pause_info") if (last_action == "paused" and bldr.get("pause_info")) else None
+    active_pause = (
+        plan.get("pause_info")
+        if (last_action == "paused" and plan.get("pause_info"))
+        else (
+            ref.get("pause_info")
+            if (last_action == "paused" and ref.get("pause_info"))
+            else (bldr.get("pause_info") if (last_action == "paused" and bldr.get("pause_info")) else None)
+        )
     )
     if active_pause:
         pinfo = dict(active_pause)
@@ -1950,7 +2116,11 @@ def _extract_final_outcome(
     phi = PhiSpec.from_dict(phi_dict) if isinstance(phi_dict, dict) else fallback_generic_phi()
     per_file = (ref.get("per_file_diagnostics") if ref else bldr.get("per_file_diagnostics")) or {}
     new_errs = _count_new_errors(per_file)
-    behav_ok = any(b.get("ok") and b.get("exit_code") == 0 for b in bldr.get("behavioral_checks", ())) if bldr.get("behavioral_checks") else None
+    if ref and (ref.get("refiner_edited") or ref.get("behavioral_checks")):
+        active_behav_checks = ref.get("behavioral_checks", ())
+    else:
+        active_behav_checks = bldr.get("behavioral_checks", ())
+    behav_ok = any(b.get("ok") and b.get("exit_code") == 0 for b in active_behav_checks) if active_behav_checks else None
     cand = CandidateEval(
         candidate_id="main",
         artifact=answer,
@@ -2247,9 +2417,18 @@ async def resume_task(
 
     session = ToolSession(root=root, profile=cfg.profile)
     bldr_ns = _unfreeze(store.view().namespace("builder"))
-    session.touched_files = list(bldr_ns.get("touched_files", ()))
-    session.edited_baselines = dict(bldr_ns.get("edited_baselines", {}))
-    session.behavioral_checks = list(bldr_ns.get("behavioral_checks", ()))
+    ref_ns = _unfreeze(store.view().namespace("refiner"))
+    active_ns = ref_ns if (pause.resume_node == "Refiner" and ref_ns) else bldr_ns
+    session.touched_files = list(dict.fromkeys(list(bldr_ns.get("touched_files", ())) + list(ref_ns.get("touched_files", ()))))
+    session.edited_baselines = {**dict(bldr_ns.get("edited_baselines", {})), **dict(ref_ns.get("edited_baselines", {}))}
+    session.behavioral_checks = list(active_ns.get("behavioral_checks", ()))
+    root_res = root.resolve()
+    for rel, full_hash in pause.file_hashes.items():
+        if not full_hash:
+            continue
+        target = (root_res / rel).resolve()
+        if target.is_file():
+            session.tracker.record(target, str(full_hash)[:12])
     if approve and pause.approval_details.get("digest"):
         session.approved_digests.add(str(pause.approval_details["digest"]))
 

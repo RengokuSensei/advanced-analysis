@@ -46,6 +46,7 @@ def _trusted_termux_ld_preload() -> str:
 def scrub_env(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
     env = {k: os.environ[k] for k in SAFE_ENV_KEYS if k in os.environ}
     env.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
+    env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
     termux_preload = _trusted_termux_ld_preload()
     if termux_preload:
         env["LD_PRELOAD"] = termux_preload

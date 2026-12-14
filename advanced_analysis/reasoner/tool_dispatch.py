@@ -347,6 +347,7 @@ async def execute_tool(
             rel = str(res.data["path"])
             session.breaker.clear_reads_for(path_arg)
             session.breaker.clear_reads_for(rel)
+            session.behavioral_checks.clear()
             if rel not in session.edited_baselines and res.tx_id:
                 session.edited_baselines[rel] = res.tx_id
             if rel not in session.touched_files:
@@ -370,6 +371,7 @@ async def execute_tool(
             rel = str(res.data["path"])
             session.breaker.clear_reads_for(path_arg)
             session.breaker.clear_reads_for(rel)
+            session.behavioral_checks.clear()
             if rel not in session.edited_baselines and res.tx_id:
                 session.edited_baselines[rel] = res.tx_id
             if rel not in session.touched_files:

@@ -576,9 +576,10 @@ class TestV07HarnessUpgrades(unittest.TestCase):
                 }
             )
             res = asyncio.run(run_task("Fix mul in app.py", root=root, adapter=MockModelAdapter(resp_fn), config=cfg, tier_override=1))
-            self.assertEqual(counts["inspector"], 1)
+            self.assertEqual(counts["inspector"], 2)
             self.assertEqual(counts["refiner"], 2)
             self.assertEqual(res["status"], "completed")
+            self.assertEqual(res["verification_status"], "checks_passed")
             self.assertEqual((root / "app.py").read_text(encoding="utf-8"), "def mul(a, b): return a * b\n")
 
         with tempfile.TemporaryDirectory() as tmp2:
