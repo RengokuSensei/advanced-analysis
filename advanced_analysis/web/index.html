@@ -379,8 +379,12 @@
         <span class="kv-k">CWD</span><span id="sgCwd"></span>
         <span class="kv-k">Digest</span><span id="sgDigest"></span>
       </div>
+      <div id="sgRunScopeWarn" class="warn-banner hidden">
+        Approving for this run allows re-running this exact test-runner command in this CWD up to 5 times during this task; subsequent runs will execute workspace code edited by the agent.
+      </div>
       <div class="row">
         <button id="sgApproveBtn" class="warn" type="button">Approve Exact Digest</button>
+        <button id="sgApproveRunBtn" class="warn hidden" type="button">Approve for This Run (Max 5)</button>
         <button id="sgDenyBtn" class="secondary" type="button">Dismiss</button>
       </div>
     </section>
@@ -463,6 +467,8 @@
       const sgCwd = el("sgCwd");
       const sgDigest = el("sgDigest");
       const sgApproveBtn = el("sgApproveBtn");
+      const sgApproveRunBtn = el("sgApproveRunBtn");
+      const sgRunScopeWarn = el("sgRunScopeWarn");
       const sgDenyBtn = el("sgDenyBtn");
 
       const runStatusBadge = el("runStatusBadge");
@@ -569,6 +575,14 @@
           sgCommand.textContent = String(details.normalized_command || pause.prompt_to_user || "");
           sgCwd.textContent = String(details.cwd || "(workspace root)");
           sgDigest.textContent = details.digest ? ("sha256:" + String(details.digest)) : "-";
+          const runEligible = Boolean(details.is_recognized_test_runner);
+          if (runEligible) {
+            sgApproveRunBtn.classList.remove("hidden");
+            sgRunScopeWarn.classList.remove("hidden");
+          } else {
+            sgApproveRunBtn.classList.add("hidden");
+            sgRunScopeWarn.classList.add("hidden");
+          }
           shellApprovalCard.classList.remove("hidden");
         } else if (kind === "cancelled") {
           const node = String(pause.resume_node || "Builder");
@@ -774,10 +788,14 @@
           return;
         }
         if (vStatus) {
-          verifyStatusBadge.textContent = vStatus === "reviewed_only"
-            ? "verify: Reviewed only (not fact-checked)"
-            : ("verify: " + vStatus);
-          verifyStatusBadge.className = "badge " + (vStatus === "checks_passed" ? "ok" : (vStatus === "reviewed_only" ? "warn" : "warn"));
+          if (vStatus === "reviewed_only") {
+            verifyStatusBadge.textContent = "verify: Reviewed only (not fact-checked)";
+          } else if (vStatus === "self_tests_passed") {
+            verifyStatusBadge.textContent = "verify: Self-authored tests only";
+          } else {
+            verifyStatusBadge.textContent = "verify: " + vStatus;
+          }
+          verifyStatusBadge.className = "badge " + (vStatus === "checks_passed" ? "ok" : "warn");
           verifyStatusBadge.classList.remove("hidden");
         }
 
@@ -787,6 +805,9 @@
             msg += " Defects (" + String(defects.length) + "): " + defects.join("; ");
           }
           showBanner(unverifiedBanner, msg);
+        } else if (vStatus === "self_tests_passed") {
+          const note = String((src && src.verification_note) || "Verified only against agent-authored tests (no pre-existing test suite verified).");
+          showBanner(unverifiedBanner, "SELF-TESTS ONLY: " + note);
         } else {
           showBanner(unverifiedBanner, "");
         }
@@ -1077,6 +1098,7 @@
         resumeCurrentPause({ answer });
       });
       sgApproveBtn.addEventListener("click", () => resumeCurrentPause({ approve: true }));
+      sgApproveRunBtn.addEventListener("click", () => resumeCurrentPause({ approve_for_run: true }));
       sgDenyBtn.addEventListener("click", () => renderPendingPause(null));
 
       // Initialize from sessionStorage on page load

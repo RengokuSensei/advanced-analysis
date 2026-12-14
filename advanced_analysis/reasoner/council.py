@@ -61,6 +61,7 @@ from advanced_analysis.reasoner.tool_dispatch import (
     get_scoped_tool_schemas,
 )
 from advanced_analysis.safety.audit import IGNORED_DIRS, sha256_file
+from advanced_analysis.safety.shellguard import ShellGuard
 from advanced_analysis.tools.diagnostics import diagnostics
 from advanced_analysis.tools.fs_tools import read_file
 from advanced_analysis.tools.vision_tool import media_probe
@@ -260,6 +261,128 @@ def _workspace_has_test_files(root: Path, scout: Optional[Mapping[str, Any]] = N
             if (fname.startswith("test_") or fname.endswith("_test.py")) and fname.endswith(".py"):
                 return True
     return False
+
+
+def _list_workspace_files(root: Path) -> List[str]:
+    """Return sorted workspace-relative paths for all non-ignored regular files."""
+    root_res = root.resolve()
+    files: List[str] = []
+    for cur, dirnames, filenames in os.walk(root_res, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_DIRS)
+        cur_path = Path(cur)
+        for fname in sorted(filenames):
+            try:
+                rel = str((cur_path / fname).relative_to(root_res)).replace("\\", "/")
+            except ValueError:
+                continue
+            files.append(rel)
+    return files
+
+
+def _list_test_files(root: Path, search_dirs: Sequence[str] = ()) -> List[str]:
+    """Return sorted workspace-relative Python test file paths matching discovery scope."""
+    root_res = root.resolve()
+    roots_to_walk: List[Path] = []
+    if search_dirs:
+        for sd in search_dirs:
+            cand = (root_res / str(sd)).resolve()
+            if cand.is_dir():
+                roots_to_walk.append(cand)
+    if not roots_to_walk:
+        roots_to_walk = [root_res]
+
+    found: List[str] = []
+    seen: set[str] = set()
+    for base in roots_to_walk:
+        for cur, dirnames, filenames in os.walk(base, followlinks=False):
+            dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_DIRS)
+            cur_path = Path(cur)
+            for fname in sorted(filenames):
+                if (fname.startswith("test_") or fname.endswith("_test.py")) and fname.endswith(".py"):
+                    try:
+                        rel = str((cur_path / fname).relative_to(root_res)).replace("\\", "/")
+                    except ValueError:
+                        continue
+                    if rel not in seen:
+                        seen.add(rel)
+                        found.append(rel)
+    return found
+
+
+def _detect_self_authored_tests_only(
+    root: Path,
+    behavioral_checks: Sequence[Mapping[str, Any]],
+    touched_files: Sequence[str],
+    preexisting_files: Optional[Sequence[str]] = None,
+) -> Tuple[bool, List[str]]:
+    """Return (True, targets) when passing test-runner checks verified ONLY agent-authored/edited tests."""
+    passing = [
+        b for b in behavioral_checks
+        if isinstance(b, Mapping) and b.get("ok") and int(b.get("exit_code", 1)) == 0
+    ]
+    if not passing:
+        return False, []
+
+    passing_runners: List[Mapping[str, Any]] = []
+    for b in passing:
+        cmd_str = str(b.get("command", ""))
+        is_tr = b.get("is_test_runner")
+        if is_tr is None:
+            is_tr = ShellGuard.is_recognized_test_runner(cmd_str)
+        if is_tr:
+            passing_runners.append(b)
+    if not passing_runners:
+        return False, []
+
+    def _norm(p: str) -> str:
+        s = str(p).replace("\\", "/")
+        return s[2:] if s.startswith("./") else s
+
+    touched_set = {_norm(p) for p in touched_files if str(p).strip()}
+    preexisting_known = preexisting_files is not None
+    preexisting_set = {_norm(p) for p in (preexisting_files or ()) if str(p).strip()}
+
+    def _is_clean_preexisting(rel: str) -> bool:
+        return (rel not in touched_set) and (not preexisting_known or rel in preexisting_set)
+
+    has_clean_preexisting = False
+    saw_non_python_runner = False
+    agent_targets: List[str] = []
+
+    for b in passing_runners:
+        cmd_str = str(b.get("command", ""))
+        targets = [_norm(t) for t in (b.get("test_targets") or ()) if str(t).strip()]
+        search_dirs = [_norm(d) for d in (b.get("test_search_dirs") or ()) if str(d).strip()]
+        if targets:
+            for t in targets:
+                if _is_clean_preexisting(t):
+                    has_clean_preexisting = True
+                elif t not in agent_targets:
+                    agent_targets.append(t)
+        elif any(k in cmd_str.lower() for k in ("unittest", "pytest", "py.test")):
+            for df in _list_test_files(root, search_dirs):
+                if _is_clean_preexisting(df):
+                    has_clean_preexisting = True
+                elif df not in agent_targets:
+                    agent_targets.append(df)
+        else:
+            saw_non_python_runner = True
+            ws_files = preexisting_set if preexisting_known else set(_list_workspace_files(root))
+            non_py = [
+                f for f in (ws_files | touched_set)
+                if re.search(r"(?:\.test\.|\.spec\.|_test\.go$|(?:^|/)tests/.*\.rs$)", f)
+            ]
+            for nf in non_py:
+                if _is_clean_preexisting(nf):
+                    has_clean_preexisting = True
+                elif nf not in agent_targets:
+                    agent_targets.append(nf)
+            if not non_py:
+                has_clean_preexisting = True
+
+    if has_clean_preexisting or (saw_non_python_runner and not agent_targets):
+        return False, []
+    return True, agent_targets
 
 
 def _hash_rel_paths(root: Path, rel_paths: Sequence[str]) -> Dict[str, str]:
@@ -583,7 +706,13 @@ async def _run_tool_loop(
     active_schemas = tool_schemas if tool_schemas is not None else TOOL_SCHEMAS
     malformed_retries = 0
 
-    if pending_tool and (pending_tool.get("tool") != "run_shell" or session.approved_digests):
+    if pending_tool and (
+        pending_tool.get("tool") != "run_shell"
+        or session.has_approval_for(
+            command=(pending_tool.get("args") or {}).get("command"),
+            argv=(pending_tool.get("args") or {}).get("argv"),
+        )
+    ):
         pt_name = str(pending_tool.get("tool", ""))
         pt_args = dict(pending_tool.get("args") or {})
         pt_hint = str(pt_args.get("path") or pt_args.get("command") or "")[:60]
@@ -1213,6 +1342,12 @@ class BuilderNode(Node):
         )
         plan_phi = prep_res.get("plan", {}).get("phi_spec", {})
         gates = [g.get("name", "") for g in plan_phi.get("kill_gates", [])] if isinstance(plan_phi, dict) else []
+        self_tests_only, self_test_targets = _detect_self_authored_tests_only(
+            self.session.root,
+            exec_res["behavioral_checks"],
+            touched,
+            self.session.preexisting_files,
+        )
         await commit(_unfreeze({
             "requirements": prep_res["task_text"],
             "kill_gates": gates or ["Zero new syntax/diagnostic errors on touched files"],
@@ -1220,6 +1355,8 @@ class BuilderNode(Node):
             "telemetry": telemetry_summary,
             "per_file_diagnostics": exec_res["per_file_diagnostics"],
             "behavioral_checks": exec_res["behavioral_checks"],
+            "self_tests_only": self_tests_only,
+            "self_test_targets": self_test_targets,
             "advisory_no_mutation": exec_res.get("advisory_no_mutation", False),
             "tests_required": exec_res.get("tests_required", False),
             "tier": prep_res["tier"],
@@ -1254,7 +1391,7 @@ class BlindInspectorNode(InspectorNode):
             max_retries=1,
             allowed_keys={
                 "requirements", "kill_gates", "artifact", "telemetry",
-                "per_file_diagnostics", "behavioral_checks", "tier", "plan",
+                "per_file_diagnostics", "behavioral_checks", "self_tests_only", "self_test_targets", "tier", "plan",
                 "mutation_expected", "untouched_targets", "mutation_unchanged",
                 "target_candidates", "explicit_targets", "tests_required", "advisory_no_mutation",
             },
@@ -1283,6 +1420,8 @@ class BlindInspectorNode(InspectorNode):
             "requirements": requirements,
             "per_file_diagnostics": active_ns.get("per_file_diagnostics") or mat.get("per_file_diagnostics", {}),
             "behavioral_checks": list(active_ns.get("behavioral_checks") or mat.get("behavioral_checks") or []),
+            "self_tests_only": bool(active_ns.get("self_tests_only", mat.get("self_tests_only", False))),
+            "self_test_targets": list(active_ns.get("self_test_targets") or mat.get("self_test_targets") or []),
             "tier": int(mat.get("tier", 1)),
             "artifact": artifact,
             "advisory_no_mutation": bool(bldr_ns.get("advisory_no_mutation", mat.get("advisory_no_mutation", False))),
@@ -1448,10 +1587,16 @@ class BlindInspectorNode(InspectorNode):
             "missing_sensor": str(audit.get("missing_sensor", "")),
             "inspector_mode": mode_used,
             "post_refiner_inspected": bool(prep_res.get("post_refiner_inspected", False)),
+            "self_tests_only": bool(prep_res.get("self_tests_only", False) and behav_passed),
+            "self_test_targets": list(prep_res.get("self_test_targets") or []),
             "verification_status": (
                 "unverified"
                 if not final_pass
-                else ("checks_passed" if (behav_passed or diag_clean) else "reviewed_only")
+                else (
+                    "self_tests_passed"
+                    if (behav_passed and prep_res.get("self_tests_only"))
+                    else ("checks_passed" if (behav_passed or diag_clean) else "reviewed_only")
+                )
             ),
             "_usage": usage,
         }
@@ -1751,6 +1896,12 @@ class RefinerNode(Node):
             records=exec_res.get("records") or (),
             touched_files=touched,
         )
+        self_tests_only, self_test_targets = _detect_self_authored_tests_only(
+            self.session.root,
+            exec_res.get("behavioral_checks") or (),
+            touched,
+            self.session.preexisting_files,
+        )
         await commit(_unfreeze({
             "refine_pass": exec_res["refine_pass"],
             "refiner_tx_id": exec_res["refiner_tx_id"],
@@ -1760,6 +1911,8 @@ class RefinerNode(Node):
             "telemetry": telemetry_summary,
             "per_file_diagnostics": exec_res["per_file_diagnostics"],
             "behavioral_checks": exec_res.get("behavioral_checks", []),
+            "self_tests_only": self_tests_only,
+            "self_test_targets": self_test_targets,
             "touched_files": touched,
             "edited_baselines": dict(exec_res.get("edited_baselines") or self.session.edited_baselines),
             "builder_tool_history": exec_res.get("records") or [],
@@ -1877,7 +2030,15 @@ def _save_checkpoint_pause(
     wall_clock_fn: Callable[[], float] = time.time,
 ) -> PauseRequest:
     state = store.state_dict()
-    ns = state.get("namespaces", {})
+    ns = state.setdefault("namespaces", {})
+    task_ns = dict(ns.get("task", {}))
+    if session.run_id:
+        task_ns["run_id"] = session.run_id
+    if session.preexisting_files is not None and "preexisting_files" not in task_ns:
+        task_ns["preexisting_files"] = list(session.preexisting_files)
+    if session.run_scoped_approvals:
+        task_ns["run_scoped_approvals"] = {k: dict(v) for k, v in session.run_scoped_approvals.items()}
+    ns["task"] = task_ns
     scout_probed = list(ns.get("scout", {}).get("probed_files", {}).keys())
     bldr = ns.get("builder", {})
     ref = ns.get("refiner", {})
@@ -1895,12 +2056,18 @@ def _save_checkpoint_pause(
         + list(bldr.get("touched_files", ()))
         + list(ref.get("touched_files", ()))
     ))
+    det_copy = dict(approval_details)
+    if kind == "shell_approval":
+        det_copy["is_recognized_test_runner"] = (
+            (not bool(det_copy.get("requires_root", False)))
+            and ShellGuard.is_recognized_test_runner(str(det_copy.get("normalized_command", "")))
+        )
     pause = PauseRequest(
         pause_id=new_pause_id(),
         kind=kind,
         prompt_to_user=prompt_to_user,
         approval_token_id=approval_token_id,
-        approval_details=dict(approval_details),
+        approval_details=det_copy,
         resume_node=resume_node,
         file_hashes=compute_file_hashes(session.root, tracked_paths),
         state_dict=state,
@@ -2226,7 +2393,9 @@ def _extract_final_outcome(
         return {
             "status": "paused",
             "run_status": "paused",
+            "run_id": str(task_ns.get("run_id") or session.run_id or ""),
             "verification_status": "unverified",
+            "verification_note": "",
             "budget_soft_overrun_s": 0.0,
             "skipped_nodes": [],
             "defects": [],
@@ -2384,6 +2553,20 @@ def _extract_final_outcome(
     budget_soft_overrun_s = round(max(0.0, proc_s - max_wall_s), 3) if max_wall_s > 0 else 0.0
     skipped_nodes = list(budget_out.get("skipped_nodes") or [])
 
+    all_touched = list(dict.fromkeys(
+        list(session.touched_files)
+        + list(bldr.get("touched_files", ()))
+        + list(ref.get("touched_files", ()))
+    ))
+    preexisting_files = task_ns.get("preexisting_files") if "preexisting_files" in task_ns else session.preexisting_files
+    self_tests_only, self_test_targets = _detect_self_authored_tests_only(
+        session.root,
+        active_behav_checks,
+        all_touched,
+        preexisting_files,
+    )
+    verification_note = ""
+
     if final_status in ("interrupted", "timeout", "budget_exceeded"):
         verification_status = "unverified"
     elif int(gate.get("tier", 1)) == 0:
@@ -2397,7 +2580,10 @@ def _extract_final_outcome(
         and not ref.get("regression_reverted")
         and not ref.get("class1_failed")
     ):
-        if behav_ok is True or (bool(per_file) and new_errs == 0):
+        if self_tests_only and behav_ok is True:
+            verification_status = "self_tests_passed"
+            verification_note = "Verified only against agent-authored tests (no pre-existing test suite verified)."
+        elif behav_ok is True or (bool(per_file) and new_errs == 0):
             verification_status = "checks_passed"
         else:
             verification_status = "reviewed_only"
@@ -2416,13 +2602,32 @@ def _extract_final_outcome(
         edit_ops = len(session.touched_files)
     calls_per_edit = round(builder_calls / edit_ops, 3) if edit_ops > 0 else float(builder_calls)
 
+    run_approvals = [
+        {
+            "digest": d,
+            "approval_scope": "run",
+            "normalized_command": str(v.get("normalized_command", "")),
+            "cwd": str(v.get("cwd", "")),
+            "used_count": int(v.get("used_count", 0)),
+            "remaining_uses": int(v.get("remaining_uses", 0)),
+            "max_uses": int(v.get("max_uses", 0)),
+            "run_id": str(v.get("run_id", "")),
+        }
+        for d, v in sorted(session.run_scoped_approvals.items())
+        if isinstance(v, Mapping)
+    ]
+
     outcome: Dict[str, Any] = {
         "tx_id": tx_id,
+        "run_id": str(task_ns.get("run_id") or session.run_id or tx_id),
         "timestamp": float(wall_clock_fn()),
         "task_text": str(task_ns.get("task_text", "")),
         "status": final_status,
         "run_status": run_status,
         "verification_status": verification_status,
+        "verification_note": verification_note,
+        "self_test_targets": self_test_targets,
+        "run_approvals": run_approvals,
         "budget_soft_overrun_s": budget_soft_overrun_s,
         "skipped_nodes": skipped_nodes,
         "defects": defects_list,
@@ -2470,12 +2675,21 @@ async def run_task(
     cancel_token: Optional[CancelToken] = None,
 ) -> Dict[str, Any]:
     cfg = config or EngineConfig.for_profile("flagship")
-    session = ToolSession(root=root, profile=cfg.profile)
+    run_id = f"run_{int(wall_clock_fn() * 1000)}_{secrets.token_hex(3)}"
+    preexisting_files = _list_workspace_files(root)
+    session = ToolSession(
+        root=root,
+        profile=cfg.profile,
+        run_id=run_id,
+        preexisting_files=preexisting_files,
+    )
     store = SharedStore({
         "task": {
             "task_text": task_text,
             "tier_override": tier_override,
             "enable_axiom_breaker": cfg.enable_axiom_breaker,
+            "run_id": run_id,
+            "preexisting_files": preexisting_files,
         }
     })
     flow, _ = build_step4a_flow(
@@ -2503,6 +2717,7 @@ async def resume_task(
     adapter: ModelAdapter,
     config: Optional[EngineConfig] = None,
     approve: bool = False,
+    approve_for_run: bool = False,
     answer: Optional[str] = None,
     force: bool = False,
     tier_override: Any = None,
@@ -2528,11 +2743,57 @@ async def resume_task(
 
     task_ns = dict(_unfreeze(store.view().namespace("task")))
     task_changed = False
+    run_id = str(task_ns.get("run_id") or "")
+    if not run_id:
+        run_id = f"run_resume_{pause.pause_id}"
+        task_ns["run_id"] = run_id
+        task_changed = True
+    raw_preexisting = task_ns.get("preexisting_files")
+    preexisting_files = list(raw_preexisting) if raw_preexisting is not None else None
+
+    session = ToolSession(
+        root=root,
+        profile=cfg.profile,
+        run_id=run_id,
+        preexisting_files=preexisting_files,
+    )
+    saved_run_approvals = task_ns.get("run_scoped_approvals")
+    if isinstance(saved_run_approvals, Mapping):
+        for dig, meta in saved_run_approvals.items():
+            if isinstance(meta, Mapping) and meta.get("run_id") == run_id and int(meta.get("remaining_uses", 0)) > 0:
+                session.run_scoped_approvals[str(dig)] = dict(meta)
+
+    approved_shell_effective = False
+    if pause.kind == "shell_approval" and pause.approval_details.get("digest"):
+        details = pause.approval_details
+        digest = str(details.get("digest", ""))
+        norm_cmd = str(details.get("normalized_command", ""))
+        det_cwd = str(details.get("cwd") or root)
+        req_root = bool(details.get("requires_root", False))
+        if approve_for_run:
+            registered = session.register_run_scoped_approval(
+                digest=digest,
+                normalized_command=norm_cmd,
+                cwd=det_cwd,
+                requires_root=req_root,
+            )
+            if registered:
+                task_ns["run_scoped_approvals"] = {k: dict(v) for k, v in session.run_scoped_approvals.items()}
+                task_changed = True
+                approved_shell_effective = True
+            elif not req_root and str(Path(det_cwd).resolve()) == str(root.resolve()):
+                # Non-test command: fail closed against run-scoped reuse; allow at most single-use approval.
+                session.approved_digests.add(digest)
+                approved_shell_effective = True
+        elif approve:
+            session.approved_digests.add(digest)
+            approved_shell_effective = True
+
     if answer is not None:
         task_ns["user_clarification"] = answer
         task_ns["task_text"] = f"{task_ns.get('task_text', '')}\n\nUSER CLARIFICATION: {answer}".strip()
         task_changed = True
-    approved_shell_resume = bool(approve and pause.kind == "shell_approval")
+    approved_shell_resume = bool(approved_shell_effective and pause.kind == "shell_approval")
     if bool(task_ns.get("approved_shell_resume", False)) != approved_shell_resume:
         task_ns["approved_shell_resume"] = approved_shell_resume
         task_changed = True
@@ -2547,7 +2808,6 @@ async def resume_task(
     if task_changed:
         await store.commit("task", task_ns)
 
-    session = ToolSession(root=root, profile=cfg.profile)
     bldr_ns = _unfreeze(store.view().namespace("builder"))
     ref_ns = _unfreeze(store.view().namespace("refiner"))
     active_ns = ref_ns if (pause.resume_node == "Refiner" and ref_ns) else bldr_ns
@@ -2561,8 +2821,6 @@ async def resume_task(
         target = (root_res / rel).resolve()
         if target.is_file():
             session.tracker.record(target, str(full_hash)[:12])
-    if approve and pause.approval_details.get("digest"):
-        session.approved_digests.add(str(pause.approval_details["digest"]))
 
     flow, _ = build_step4a_flow(
         adapter, session, cfg, start_at=pause.resume_node, on_event=on_event, cancel_token=cancel_token,

@@ -289,6 +289,7 @@ class ServerState:
         pause_id: str,
         *,
         approve: bool = False,
+        approve_for_run: bool = False,
         answer: Optional[str] = None,
         force: bool = False,
         paused_tier: Any = "auto",
@@ -313,6 +314,7 @@ class ServerState:
                         adapter=adapter,
                         config=run_cfg,
                         approve=approve,
+                        approve_for_run=approve_for_run,
                         answer=answer,
                         force=force,
                         on_event=_on_event,
@@ -353,6 +355,7 @@ class ServerState:
         ortho = {
             "run_status": outcome.get("run_status", "completed"),
             "verification_status": outcome.get("verification_status", "unverified"),
+            "verification_note": str(outcome.get("verification_note") or ""),
             "budget_soft_overrun_s": outcome.get("budget_soft_overrun_s", 0.0),
             "skipped_nodes": list(outcome.get("skipped_nodes") or []),
             "defects": list(outcome.get("defects") or []),
@@ -797,12 +800,14 @@ class AdvancedAnalysisHandler(BaseHTTPRequestHandler):
             return
 
         approve = bool(body.get("approve", False))
+        approve_for_run = bool(body.get("approve_for_run", False))
         raw_ans = body.get("answer")
         answer = str(raw_ans) if raw_ans is not None and str(raw_ans).strip() else None
         paused_tier = (pause.state_dict.get("namespaces", {}).get("gate", {}) or {}).get("tier", "auto")
         session = self.state.start_resume(
             pause_id,
             approve=approve,
+            approve_for_run=approve_for_run,
             answer=answer,
             force=force,
             paused_tier=paused_tier,

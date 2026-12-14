@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
+import shlex
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from advanced_analysis.safety.audit import AuditStore
-from advanced_analysis.safety.shellguard import ApprovalTokenStore, ShellGuard
+from advanced_analysis.safety.shellguard import ApprovalTokenStore, GuardDecision, ShellGuard
 from advanced_analysis.tools.base import ToolResult
 from advanced_analysis.tools.diagnostics import _baseline_path, diagnostics
 from advanced_analysis.tools.env_probe import EnvProbe
@@ -244,6 +246,102 @@ class FuzzyCallBreaker:
         self.recent = [fp for fp in self.recent if fp[0] != "read_file"]
 
 
+RUN_SCOPED_TEST_APPROVAL_CAP = 5
+
+_TEST_FILE_NAME_RE = re.compile(r"^(?:test_.*\.py|.*_test\.py)$")
+
+
+def _extract_test_targets(command: str, root: Path) -> Tuple[List[str], List[str]]:
+    """Extract explicit test file targets and search directories from a test-runner command."""
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        return [], []
+    if not tokens:
+        return [], []
+
+    bin_name = Path(tokens[0]).name.lower()
+    args = tokens[1:]
+    if (bin_name in ("python", "python3") or re.fullmatch(r"python3\.\d+", bin_name)) and len(args) >= 2 and args[0] == "-m":
+        runner = args[1]
+        rest = args[2:]
+    else:
+        runner = bin_name
+        rest = args
+
+    targets: List[str] = []
+    search_dirs: List[str] = []
+    root_res = root.resolve()
+
+    if runner not in ("unittest", "pytest", "py.test"):
+        return targets, search_dirs
+
+    opts_with_val = {"-s", "--start-directory", "-p", "--pattern", "-t", "--top-level-directory", "-k", "-m"}
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok == "discover" and runner == "unittest":
+            i += 1
+            continue
+        if tok in opts_with_val:
+            if tok in ("-s", "--start-directory") and i + 1 < len(rest):
+                d_cand = rest[i + 1].strip()
+                p_dir = (root_res / d_cand).resolve()
+                try:
+                    rel_d = str(p_dir.relative_to(root_res)) if p_dir != root_res else "."
+                except ValueError:
+                    rel_d = d_cand
+                if rel_d not in search_dirs:
+                    search_dirs.append(rel_d)
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+
+        raw_target = tok.split("::", 1)[0].strip()
+        if not raw_target:
+            i += 1
+            continue
+        p_cand = (root_res / raw_target).resolve()
+        if p_cand.is_dir():
+            try:
+                rel_d = str(p_cand.relative_to(root_res)) if p_cand != root_res else "."
+            except ValueError:
+                rel_d = raw_target
+            if rel_d not in search_dirs:
+                search_dirs.append(rel_d)
+        elif p_cand.is_file() or raw_target.endswith(".py"):
+            try:
+                rel_f = str(p_cand.relative_to(root_res))
+            except ValueError:
+                rel_f = raw_target
+            if rel_f not in targets:
+                targets.append(rel_f)
+        elif runner == "unittest" and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", raw_target):
+            # Convert dotted unittest module/package specs (e.g., tests.test_slugify -> tests/test_slugify.py)
+            parts = raw_target.split(".")
+            dir_cand = (root_res / Path(*parts)).resolve()
+            file_cand = (root_res / (str(Path(*parts)) + ".py")).resolve()
+            if dir_cand.is_dir():
+                try:
+                    rel_d = str(dir_cand.relative_to(root_res))
+                except ValueError:
+                    rel_d = str(Path(*parts))
+                if rel_d not in search_dirs:
+                    search_dirs.append(rel_d)
+            elif file_cand.is_file() or _TEST_FILE_NAME_RE.match(parts[-1] + ".py"):
+                try:
+                    rel_f = str(file_cand.relative_to(root_res))
+                except ValueError:
+                    rel_f = str(Path(*parts)) + ".py"
+                if rel_f not in targets:
+                    targets.append(rel_f)
+        i += 1
+
+    return targets, search_dirs
+
+
 @dataclass
 class ToolSession:
     root: Path
@@ -258,6 +356,96 @@ class ToolSession:
     approved_digests: set[str] = field(default_factory=set)
     active_tx_id: Optional[str] = None
     behavioral_checks: List[Dict[str, Any]] = field(default_factory=list)
+    run_id: str = ""
+    run_scoped_approvals: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    preexisting_files: Optional[List[str]] = None
+
+    def _valid_run_scoped_entry(self, dec: GuardDecision) -> Optional[Dict[str, Any]]:
+        if dec.verdict != "ASK" or dec.requires_root or not self.run_id:
+            return None
+        entry = self.run_scoped_approvals.get(dec.digest)
+        if not isinstance(entry, dict):
+            return None
+        if entry.get("run_id") != self.run_id:
+            return None
+        if entry.get("normalized_command") != dec.normalized_command:
+            return None
+        if entry.get("cwd") != str(self.root.resolve()):
+            return None
+        if entry.get("requires_root", False):
+            return None
+        if int(entry.get("remaining_uses", 0)) <= 0:
+            return None
+        if not ShellGuard.is_recognized_test_runner(dec.normalized_command):
+            return None
+        return entry
+
+    def register_run_scoped_approval(
+        self,
+        *,
+        digest: str,
+        normalized_command: str,
+        cwd: str,
+        requires_root: bool = False,
+        cap: int = RUN_SCOPED_TEST_APPROVAL_CAP,
+    ) -> bool:
+        """Register an opt-in, cap-limited run-scoped approval for a recognized test command."""
+        if not self.run_id or not digest or not normalized_command or requires_root:
+            return False
+        resolved_cwd = str(Path(cwd).resolve()) if cwd else str(self.root.resolve())
+        if resolved_cwd != str(self.root.resolve()):
+            return False
+        if ApprovalTokenStore.compute_digest(normalized_command, resolved_cwd, False) != digest:
+            return False
+        if not ShellGuard.is_recognized_test_runner(normalized_command):
+            return False
+        max_uses = max(1, int(cap))
+        self.run_scoped_approvals[digest] = {
+            "run_id": self.run_id,
+            "normalized_command": normalized_command,
+            "cwd": resolved_cwd,
+            "requires_root": False,
+            "remaining_uses": max_uses,
+            "used_count": 0,
+            "max_uses": max_uses,
+        }
+        return True
+
+    def has_approval_for(self, command: Optional[str] = None, *, argv: Optional[Sequence[str]] = None) -> bool:
+        """Return True if a single-use or valid run-scoped approval matches the command."""
+        dec = ShellGuard.evaluate(command=command, argv=argv, cwd=str(self.root))
+        if dec.verdict != "ASK":
+            return False
+        if dec.digest in self.approved_digests:
+            return True
+        return self._valid_run_scoped_entry(dec) is not None
+
+    def consume_shell_approval(self, dec: GuardDecision) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
+        """Consume either a single-use digest or one bounded use of a run-scoped test approval."""
+        if dec.verdict != "ASK":
+            return None, None
+        if dec.digest in self.approved_digests:
+            self.approved_digests.remove(dec.digest)
+            tok = self.token_store.issue(dec, str(self.root))
+            return tok, {
+                "approval_scope": "once",
+                "digest": dec.digest,
+                "run_id": self.run_id,
+            }
+        entry = self._valid_run_scoped_entry(dec)
+        if entry is not None:
+            entry["remaining_uses"] = int(entry.get("remaining_uses", 0)) - 1
+            entry["used_count"] = int(entry.get("used_count", 0)) + 1
+            tok = self.token_store.issue(dec, str(self.root))
+            return tok, {
+                "approval_scope": "run",
+                "digest": dec.digest,
+                "run_id": self.run_id,
+                "used_count": entry["used_count"],
+                "uses_remaining": entry["remaining_uses"],
+                "max_uses": int(entry.get("max_uses", RUN_SCOPED_TEST_APPROVAL_CAP)),
+            }
+        return None, None
 
     def __post_init__(self) -> None:
         self.root = self.root.resolve()
@@ -401,12 +589,11 @@ async def execute_tool(
         cmd = args.get("command")
         argv = args.get("argv")
         approval_tok = args.get("approval_token")
-        # Allow resumed pre-approved command digest once
-        if not approval_tok and session.approved_digests:
+        approval_meta: Optional[Dict[str, Any]] = None
+        # Allow resumed single-use or strictly bounded run-scoped test-runner approval
+        if not approval_tok and (session.approved_digests or session.run_scoped_approvals):
             dec = ShellGuard.evaluate(command=cmd, argv=argv, cwd=str(session.root))
-            if dec.verdict == "ASK" and dec.digest in session.approved_digests:
-                session.approved_digests.remove(dec.digest)
-                approval_tok = session.token_store.issue(dec, str(session.root))
+            approval_tok, approval_meta = session.consume_shell_approval(dec)
         res = await run_shell(
             argv=argv,
             command=cmd,
@@ -418,6 +605,26 @@ async def execute_tool(
             node=node,
             branch_id=branch_id,
         )
+        if approval_meta is not None:
+            if isinstance(res.data, dict):
+                res.data["approval_scope"] = approval_meta["approval_scope"]
+                if "uses_remaining" in approval_meta:
+                    res.data["uses_remaining"] = approval_meta["uses_remaining"]
+                if approval_meta.get("run_id"):
+                    res.data["run_id"] = approval_meta["run_id"]
+            if session.audit is not None:
+                session.audit.log_event({
+                    "event": "shell_approval_used",
+                    "run_id": approval_meta.get("run_id", ""),
+                    "digest": approval_meta.get("digest", ""),
+                    "command": " ".join(argv) if argv else str(cmd or ""),
+                    "cwd": str(session.root.resolve()),
+                    "approval_scope": approval_meta["approval_scope"],
+                    "used_count": approval_meta.get("used_count"),
+                    "uses_remaining": approval_meta.get("uses_remaining"),
+                    "node": node,
+                    "branch_id": branch_id,
+                })
         if node != "Scout" and res.exit_code != 126:
             session.breaker.clear_all_reads()
             cmd_label = " ".join(argv) if argv else str(cmd or "")
@@ -426,11 +633,19 @@ async def execute_tool(
                 for tok in ("pytest", "unittest", "python", "node", "npm", "cargo", "go test", "./")
             )
             if is_behavioral:
-                session.behavioral_checks.append({
+                is_tr = ShellGuard.is_recognized_test_runner(command=cmd, argv=argv)
+                targets, search_dirs = _extract_test_targets(cmd_label, session.root) if is_tr else ([], [])
+                check_rec: Dict[str, Any] = {
                     "command": cmd_label,
                     "exit_code": res.exit_code,
                     "ok": res.ok,
-                })
+                    "is_test_runner": is_tr,
+                    "test_targets": targets,
+                    "test_search_dirs": search_dirs,
+                }
+                if approval_meta is not None:
+                    check_rec["approval_scope"] = approval_meta["approval_scope"]
+                session.behavioral_checks.append(check_rec)
         return res, False
 
     if tool_name == "diagnostics":

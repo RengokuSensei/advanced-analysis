@@ -126,8 +126,16 @@ def render_engine_receipt(out: Dict[str, Any], *, model: str = "") -> str:
         assumptions.append(f"missing_sensor={insp.get('missing_sensor')}")
     if phi.get("generic_rubric_fallback"):
         assumptions.append("generic_rubric_fallback=true")
+    if out.get("verification_note"):
+        assumptions.append(sanitize_terminal_text(str(out["verification_note"])))
     if ref.get("unresolved_defects"):
         assumptions.append(f"unresolved={ref.get('unresolved_defects')}")
+
+    run_approvals = [a for a in (out.get("run_approvals") or ()) if isinstance(a, dict)]
+    run_app_parts = [
+        f"approval_scope={a.get('approval_scope', 'run')} used={a.get('used_count', 0)}/{a.get('max_uses', 5)} rem={a.get('remaining_uses', 0)} cmd={sanitize_terminal_text(str(a.get('normalized_command', '')))}"
+        for a in run_approvals
+    ]
 
     proc_s = float(budget.get("processing_s", budget.get("elapsed_s", 0.0)))
     paused_s = float(budget.get("paused_s", 0.0))
@@ -147,6 +155,7 @@ def render_engine_receipt(out: Dict[str, Any], *, model: str = "") -> str:
         *node_lines[:7],
         f"Timing          : processing_s={proc_s:.2f}s | paused_s={paused_s:.2f}s | total_wall_s={total_s:.2f}s (calls={budget.get('llm_calls', 0)})",
         f"Assumptions/Unv : {'; '.join(assumptions) if assumptions else 'None'}",
+        *( [f"Run Approvals   : {'; '.join(run_app_parts)}"] if run_app_parts else [] ),
         f"Trace File      : {out.get('trace_path', 'n/a')}",
     ]
     return "\n".join(lines)
@@ -158,6 +167,8 @@ def format_stealth_output(out: Dict[str, Any]) -> str:
     boundary = str(out.get("boundary_statement") or "").strip()
     if boundary:
         parts.append(f"Boundary: {sanitize_terminal_text(boundary)}")
+    if out.get("verification_note"):
+        parts.append(f"Verification: {sanitize_terminal_text(str(out['verification_note']))}")
     budget = out.get("budget") or {}
     if out.get("status") == "budget_exceeded":
         parts.append(
@@ -211,8 +222,17 @@ def _prompt_inline_hitl(
         print(f"Command : {cmd}", file=stream)
         print(f"CWD     : {cwd}", file=stream)
         print(f"Digest  : sha256:{digest}", file=stream)
+        if details.get("is_recognized_test_runner"):
+            print(
+                "Note    : Test runner eligible for run-scoped reuse (max 5 uses; re-runs execute edited workspace code).",
+                file=stream,
+            )
+            ans = input_fn("Approve execution? [y] once / [r] this run / [N] deny: ").strip().lower()
+            if ans in ("r", "run"):
+                return {"approve": False, "approve_for_run": True, "cancelled": False}
+            return {"approve": ans in ("y", "yes"), "approve_for_run": False, "cancelled": ans not in ("y", "yes")}
         ans = input_fn("Approve execution? [y/N]: ").strip().lower()
-        return {"approve": ans in ("y", "yes"), "cancelled": ans not in ("y", "yes")}
+        return {"approve": ans in ("y", "yes"), "approve_for_run": False, "cancelled": ans not in ("y", "yes")}
 
     q = sanitize_terminal_text(str(pause.get("prompt_to_user", "Clarification needed:")))
     print("\n--- CIRCUIT BREAKER: FRAME CONFLICT ---", file=stream)
@@ -395,6 +415,7 @@ def _drive_hitl_loop(
                 adapter=use_adapter,
                 config=cfg,
                 approve=bool(choice.get("approve", False)),
+                approve_for_run=bool(choice.get("approve_for_run", False)),
                 answer=choice.get("answer"),
                 on_event=ticker.handle,
             )
@@ -451,6 +472,7 @@ def execute_cli_resume(
                 adapter=use_adapter,
                 config=cfg,
                 approve=args.approve,
+                approve_for_run=bool(getattr(args, "approve_for_run", False)),
                 answer=args.answer or None,
                 force=args.force,
                 tier_override=tier_ov,
@@ -558,7 +580,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_res = sub.add_parser("resume", help="Resume a checkpointed HITL pause.")
     p_res.add_argument("pause_id", help="Pause ID from .aa_state/checkpoints/")
     p_res.add_argument("--tier", choices=("auto", "0", "1", "2"), default="auto", help="Optional tier override on resume.")
-    p_res.add_argument("--approve", action="store_true", help="Approve pending ShellGuard command.")
+    p_res.add_argument("--approve", action="store_true", help="Approve pending ShellGuard command once.")
+    p_res.add_argument(
+        "--approve-for-run",
+        action="store_true",
+        help="Opt-in: reuse exact test-runner command + CWD within this run (max 5 uses; re-runs execute edited workspace code).",
+    )
     p_res.add_argument("--answer", default="", help="Clarifying answer for Circuit Breaker pauses.")
     p_res.add_argument("--force", action="store_true", help="Force resume even if workspace files changed.")
     _add_shared_run_flags(p_res)

@@ -221,3 +221,45 @@ class ShellGuard:
 
         reason = "Privileged/protected path command" if requires_root else "Command requires confirmation (not in read-only allowlist)"
         return GuardDecision("ASK", reason, cmd_str, requires_root, digest, is_readonly=False)
+
+    @classmethod
+    def is_recognized_test_runner(
+        cls,
+        command: Optional[str] = None,
+        *,
+        argv: Optional[Sequence[str]] = None,
+    ) -> bool:
+        """Return True only for pure, unchained recognized test-runner invocations."""
+        dec = cls.evaluate(command=command, argv=argv, cwd=".")
+        if dec.verdict == "BLOCK" or dec.requires_root:
+            return False
+        cmd_str = dec.normalized_command.strip()
+        if not cmd_str:
+            return False
+
+        # Reject shell chaining, redirection, backgrounding, newlines, and expansions.
+        if any(op in cmd_str for op in (";", "|", "&", ">", "<", "`", "$(", "${", "\n", "\r")):
+            return False
+        for pat, _ in EXPANSION_OR_OBFUSCATION_PATTERNS:
+            if re.search(pat, cmd_str):
+                return False
+
+        try:
+            tokens = shlex.split(cmd_str)
+        except ValueError:
+            return False
+        if not tokens:
+            return False
+
+        # Reject inline code flags such as -c (e.g. python3 -c).
+        if any(tok == "-c" or tok.startswith("-c=") for tok in tokens[1:]):
+            return False
+
+        bin_name = Path(tokens[0]).name.lower()
+        if bin_name in ("python", "python3") or re.fullmatch(r"python3\.\d+", bin_name):
+            return len(tokens) >= 3 and tokens[1] == "-m" and tokens[2] in ("unittest", "pytest")
+        if bin_name in ("pytest", "py.test"):
+            return True
+        if bin_name in ("npm", "pnpm", "yarn", "cargo", "go"):
+            return len(tokens) >= 2 and tokens[1] == "test"
+        return False
