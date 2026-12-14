@@ -265,6 +265,41 @@ class TestV08Fixes(unittest.TestCase):
             self.assertIn("PROBED FILES:", ref_prompts[0])
             self.assertIn("def f(): return 1", ref_prompts[0])
 
+    def test_advisory_inspector_and_refiner_never_expose_tools(self) -> None:
+        d1_t1_prompt = (
+            "Explain how to implement a pure-stdlib Python HTTP 429 retry helper with exponential backoff "
+            "and how to unit test it deterministically with a fake clock and sleep function."
+        )
+        seen_insp_sys: list[str] = []
+        seen_ref_tools: list[object] = []
+        insp_calls = [0]
+
+        def resp(msgs, kw):
+            sys_txt = msgs[0].content
+            user_txt = msgs[-1].content
+            if "Builder" in sys_txt:
+                return ModelResponse(content="Draft explanation without fake clock details.")
+            if "Extract and format" in sys_txt:
+                return ModelResponse(content=user_txt)
+            if "CLEAN ISOLATED CONTEXT" in sys_txt or kw.get("response_format"):
+                insp_calls[0] += 1
+                seen_insp_sys.append(sys_txt)
+                if insp_calls[0] == 1:
+                    return ModelResponse(content=json.dumps({"passed": False, "defects": ["Include fake clock example"], "missing_sensor": ""}))
+                return ModelResponse(content=json.dumps({"passed": True, "defects": [], "missing_sensor": ""}))
+            if "Refiner" in sys_txt:
+                seen_ref_tools.append(kw.get("tools"))
+                return ModelResponse(content="Use HTTP 429 Retry-After with exponential backoff and a fake clock + sleep.")
+            return ModelResponse(content="ok")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = asyncio.run(run_task(d1_t1_prompt, root=Path(tmp), adapter=MockModelAdapter(resp), tier_override=1))
+        self.assertEqual(out["status"], "completed")
+        self.assertEqual(out["verification_status"], "reviewed_only")
+        self.assertIn("ADVISORY-ONLY TASK", seen_insp_sys[0])
+        self.assertEqual(seen_ref_tools, [[]])
+        self.assertIn("fake clock", out["answer"])
+
 
 if __name__ == "__main__":
     unittest.main()

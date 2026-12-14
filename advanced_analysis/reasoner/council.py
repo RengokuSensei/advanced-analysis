@@ -1296,6 +1296,13 @@ class BlindInspectorNode(InspectorNode):
     async def exec(self, prep_res: Dict[str, Any]) -> Dict[str, Any]:
         assert self.runtime.adapter is not None
         msgs = [ChatMessage(role=m["role"], content=m["content"]) for m in prep_res["messages"]]
+        if prep_res.get("advisory_no_mutation") and msgs and msgs[0].role == "system":
+            msgs[0] = ChatMessage(
+                role="system",
+                content=msgs[0].content
+                + " ADVISORY-ONLY TASK: No workspace file creation, edits, or shell execution are expected or permitted. "
+                "Audit ONLY the conceptual accuracy and completeness of the explanation; do NOT ask for workspace files or test runs.",
+            )
         per_file = prep_res["per_file_diagnostics"]
         diag_clean = bool(per_file) and all(
             isinstance(d, dict)
@@ -1499,6 +1506,7 @@ class RefinerNode(Node):
             "defects": list(insp.get("defects", ())),
             "refine_pass": max(1, int(ref_ns.get("refine_pass", 0))) if resuming_pause else (int(ref_ns.get("refine_pass", 0)) + 1),
             "pre_new_errors": _count_new_errors(pre_diags),
+            "advisory_no_mutation": bool(bldr.get("advisory_no_mutation", False)),
             "mutation_expected": bool(bldr.get("mutation_expected", False)),
             "tests_required": bool(bldr.get("tests_required", False)),
             "target_candidates": list(bldr.get("target_candidates") or []),
@@ -1513,6 +1521,95 @@ class RefinerNode(Node):
 
     async def exec(self, prep_res: Dict[str, Any]) -> Dict[str, Any]:
         defects = list(prep_res.get("defects") or ())
+        if prep_res.get("advisory_no_mutation"):
+            assert self.runtime.adapter is not None
+            sys_prompt = (
+                "You are Refiner. This task is ADVISORY-ONLY (no files, tools, or shell execution permitted). "
+                "Address the listed conceptual feedback directly and deliver the complete refined explanation."
+            )
+            adv_msgs = [
+                ChatMessage(role="system", content=sys_prompt),
+                ChatMessage(
+                    role="user",
+                    content=(
+                        f"TASK:\n{prep_res['task_text']}\n\n"
+                        f"CURRENT DRAFT:\n{prep_res['artifact']}\n\n"
+                        f"FEEDBACK TO ADDRESS:\n{json.dumps(defects, indent=2)}"
+                    ),
+                ),
+            ]
+            is_small = bool(self.config and is_small_local_model(self.config.backend.model) and not self.config.heavy)
+            adv_max_tokens = 1536 if is_small else 3072
+            adv_rem_s: Optional[float] = None
+            adv_timeout_s: Optional[float] = None
+            if self.runtime.budget_snapshot_fn is not None:
+                _, adv_rem_s, _ = self.runtime.budget_snapshot_fn()
+                cfg_to = float(self.config.backend.timeout_seconds) if self.config else 180.0
+                adv_timeout_s = min(cfg_to, max(1.0, adv_rem_s))
+            await self.runtime.emit("Refiner", "llm_call", detail="mode=advisory_single_shot")
+            async with self.runtime.llm_slot():
+                adv_coro = self.runtime.adapter.acomplete(
+                    adv_msgs,
+                    tools=[],
+                    temperature=0.1,
+                    max_tokens=adv_max_tokens,
+                    enable_thinking=False,
+                    timeout_s=adv_timeout_s,
+                )
+                resp = await (
+                    asyncio.wait_for(adv_coro, timeout=max(1.0, adv_rem_s))
+                    if adv_rem_s is not None
+                    else adv_coro
+                )
+            tin_step = int(resp.usage.get("prompt_tokens", 0))
+            tout_step = int(resp.usage.get("completion_tokens", 0))
+            think_step = int(resp.usage.get("stage_a_completion_tokens", 0))
+            self.runtime.record_in_flight(
+                "Refiner",
+                prompt_tokens=tin_step,
+                completion_tokens=tout_step,
+                llm_calls=1,
+                thinking_tokens=think_step,
+            )
+            self.runtime.check_cancelled()
+            parsed = _parse_tool_or_final_from_text(resp.content)
+            final_text = str(parsed["final"]) if isinstance(parsed, dict) and "final" in parsed else resp.content
+            await self.runtime.emit(
+                self.name,
+                "verify",
+                detail=f"pass={prep_res['refine_pass']} mode=advisory_single_shot",
+                tokens_in=tin_step,
+                tokens_out=tout_step,
+            )
+            return {
+                "final_answer": final_text.strip(),
+                "records": [],
+                "breaker_tripped": False,
+                "reserved_stop": False,
+                "pause_info": None,
+                "approved_shell_exit_code": None,
+                "_usage": {
+                    "prompt_tokens": tin_step,
+                    "completion_tokens": tout_step,
+                    "llm_calls": 1,
+                    "thinking_tokens": think_step,
+                    "stage_a_cap": int(self.config.stage_a_budgets.get("refiner", 512)) if self.config else 512,
+                },
+                "refiner_tx_id": "",
+                "regression_reverted": False,
+                "per_file_diagnostics": {},
+                "behavioral_checks": [],
+                "touched_files": list(self.session.touched_files),
+                "edited_baselines": dict(self.session.edited_baselines),
+                "class1_failed": False,
+                "refine_pass": prep_res["refine_pass"],
+                "untouched_targets": [],
+                "mutation_unchanged": False,
+                "refiner_edited": False,
+                "refiner_ran_shell": False,
+                "advisory_refined": True,
+            }
+
         only_missing_tests = (
             bool(defects)
             and all("workspace test suite was not executed" in str(d) or "cutoff stub" in str(d) for d in defects)
@@ -1681,7 +1778,14 @@ class RefinerNode(Node):
         if exec_res["regression_reverted"]:
             return "done"
         made_progress = bool(exec_res.get("refiner_edited") or exec_res.get("refiner_ran_shell"))
-        if exec_res["refine_pass"] < 2 and (exec_res["class1_failed"] or made_progress):
+        adv_re_inspect = False
+        if exec_res.get("advisory_refined") and exec_res["refine_pass"] < 2 and not CUTOFF_STUB_RE.match(prep_res["artifact"]):
+            if self.runtime.budget_snapshot_fn is None:
+                adv_re_inspect = True
+            else:
+                _, rem_s_after, _ = self.runtime.budget_snapshot_fn()
+                adv_re_inspect = rem_s_after > 0.0
+        if exec_res["refine_pass"] < 2 and (exec_res["class1_failed"] or made_progress or adv_re_inspect):
             return "re_inspect"
         return "done"
 
