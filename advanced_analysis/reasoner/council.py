@@ -64,6 +64,7 @@ from advanced_analysis.safety.audit import IGNORED_DIRS, sha256_file
 from advanced_analysis.safety.shellguard import ShellGuard
 from advanced_analysis.tools.diagnostics import diagnostics
 from advanced_analysis.tools.fs_tools import read_file
+from advanced_analysis.tools.repo_map import HEAVY_MODEL_MAX_CHARS, SMALL_MODEL_MAX_CHARS, build_repo_map
 from advanced_analysis.tools.vision_tool import media_probe
 
 ACTION_KEYWORDS_RE = re.compile(
@@ -629,6 +630,30 @@ class ScoutNode(Node):
                 if sr.ok and isinstance(sr.data, dict):
                     search_hits = list(sr.data.get("matches", []))[:15]
 
+        scout_snap = {
+            "workspace_files": ws_files,
+            "workspace_truncated": ws_truncated,
+            "probed_files": probed_files,
+            "probed_media": probed_media,
+            "search_hits": search_hits,
+        }
+        repo_map_text = ""
+        repo_map_files: List[str] = []
+        if (ws_truncated or len(ws_files) >= 2) and not is_advisory_no_mutation_task(prep_res["task_text"], scout_snap):
+            is_small = bool(self.config and is_small_local_model(self.config.backend.model) and not self.config.heavy)
+            map_budget = SMALL_MODEL_MAX_CHARS if is_small else HEAVY_MODEL_MAX_CHARS
+            hit_files = [str(h.get("path", "")) for h in search_hits if isinstance(h, dict) and h.get("path")]
+            rm = await asyncio.to_thread(
+                build_repo_map,
+                self.session.root,
+                task_text=prep_res["task_text"],
+                probed_files=probed_files.keys(),
+                search_hit_files=hit_files,
+                max_chars=map_budget,
+            )
+            repo_map_text = rm.text
+            repo_map_files = [p for p, _ in rm.ranked_files]
+
         return {
             "env_static": static_env,
             "env_dynamic": dynamic_env,
@@ -638,6 +663,8 @@ class ScoutNode(Node):
             "probed_files": probed_files,
             "probed_media": probed_media,
             "search_hits": search_hits,
+            "repo_map": repo_map_text,
+            "repo_map_files": repo_map_files,
             "_usage": scout_usage,
         }
 
@@ -1278,7 +1305,13 @@ class BuilderNode(Node):
             plan_note = f"\n\nPHI PLAN:\n{json.dumps(prep_res['plan']['phi_spec'], default=str)}"
         if prep_res["plan"].get("boundary_statement"):
             plan_note += f"\nBOUNDARY: {prep_res['plan']['boundary_statement']}"
-        user_prompt = f"TASK:\n{prep_res['task_text']}{plan_note}\n\nSCOUT SNAPSHOT:\n{scout_brief}"
+        repo_map_text = str(prep_res["scout"].get("repo_map") or "").strip()
+        map_block = (
+            f"\n\nREPO MAP (ranked by task relevance & imports):\n{repo_map_text}"
+            if repo_map_text
+            else ""
+        )
+        user_prompt = f"TASK:\n{prep_res['task_text']}{plan_note}\n\nSCOUT SNAPSHOT:\n{scout_brief}{map_block}"
         rem_s_now: Optional[float] = None
         if self.runtime.budget_snapshot_fn is not None:
             _, rem_s_now, _ = self.runtime.budget_snapshot_fn()
@@ -1662,6 +1695,7 @@ class RefinerNode(Node):
             "approved_shell_resume": bool(task_ns.get("approved_shell_resume", False)),
             "scout_ws_files": list(scout_ns.get("workspace_files") or ()),
             "ws_truncated": bool(scout_ns.get("workspace_truncated", False)),
+            "repo_map": str(scout_ns.get("repo_map") or "")[:SMALL_MODEL_MAX_CHARS],
         }
 
     async def exec(self, prep_res: Dict[str, Any]) -> Dict[str, Any]:
@@ -1778,12 +1812,14 @@ class RefinerNode(Node):
             )
         telemetry_snap = str(prep_res.get("telemetry_snapshot") or "")[:4000]
         probed_json = json.dumps(prep_res.get("probed_snapshots") or {}, indent=2)[:3500]
+        repo_map_snap = str(prep_res.get("repo_map") or "").strip()
+        map_block = f"\n\nREPO MAP:\n{repo_map_snap}" if repo_map_snap else ""
         user_prompt = (
             f"TASK:\n{prep_res['task_text']}\n\n"
             f"CURRENT ARTIFACT:\n{prep_res['artifact']}\n\n"
             f"DEFECTS TO FIX:\n{json.dumps(defects, indent=2)}\n\n"
             f"CURRENT TELEMETRY & EDITED FILES:\n{telemetry_snap}\n\n"
-            f"PROBED FILES:\n{probed_json}"
+            f"PROBED FILES:\n{probed_json}{map_block}"
         )
         exclude_search = (not prep_res.get("ws_truncated", False)) and (len(prep_res.get("scout_ws_files") or ()) <= 25)
         active_schemas = get_scoped_tool_schemas(exclude_search=exclude_search)
