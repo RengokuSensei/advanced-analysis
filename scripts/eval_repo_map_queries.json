@@ -1,0 +1,111 @@
+[
+  {
+    "id": "Q01_approve_for_run",
+    "task_text": "Fix approve_for_run handling across resume CLI and web server",
+    "probed_files": [],
+    "expected_files": [
+      "advanced_analysis/reasoner/tool_dispatch.py",
+      "advanced_analysis/reasoner/council.py",
+      "advanced_analysis/cli.py",
+      "advanced_analysis/server.py"
+    ]
+  },
+  {
+    "id": "Q02_shellguard_runner",
+    "task_text": "Fix ShellGuard is_recognized_test_runner command chaining rejection",
+    "probed_files": ["advanced_analysis/safety/shellguard.py"],
+    "expected_files": [
+      "advanced_analysis/safety/shellguard.py",
+      "advanced_analysis/reasoner/tool_dispatch.py"
+    ]
+  },
+  {
+    "id": "Q03_self_tests_passed",
+    "task_text": "Fix self_tests_passed provenance detection for agent-authored tests",
+    "probed_files": [],
+    "expected_files": [
+      "advanced_analysis/reasoner/council.py",
+      "advanced_analysis/reasoner/tool_dispatch.py"
+    ]
+  },
+  {
+    "id": "Q04_sse_cancel",
+    "task_text": "Fix SSE stream cancellation and checkpoint saving in HTTP server",
+    "probed_files": ["advanced_analysis/server.py"],
+    "expected_files": [
+      "advanced_analysis/server.py",
+      "advanced_analysis/reasoner/checkpoint.py",
+      "advanced_analysis/core/events.py"
+    ]
+  },
+  {
+    "id": "Q05_mcp_shell_refusal",
+    "task_text": "Forbid shell_approval resume inside McpStdioServer",
+    "probed_files": [],
+    "expected_files": [
+      "advanced_analysis/mcp_server.py",
+      "advanced_analysis/reasoner/checkpoint.py",
+      "advanced_analysis/server.py"
+    ]
+  },
+  {
+    "id": "Q06_audit_undo",
+    "task_text": "Fix AuditStore undo snapshot pruning on Termux",
+    "probed_files": ["advanced_analysis/safety/audit.py"],
+    "expected_files": [
+      "advanced_analysis/safety/audit.py",
+      "advanced_analysis/tools/fs_tools.py"
+    ]
+  },
+  {
+    "id": "Q07_adapter_timeout",
+    "task_text": "Fix streaming SSE idle timeout and open_url_loopback_safe in adapter",
+    "probed_files": [],
+    "expected_files": [
+      "advanced_analysis/llm/adapter.py",
+      "advanced_analysis/config.py"
+    ]
+  },
+  {
+    "id": "Q08_frame_auditor",
+    "task_text": "Fix FrameAuditorNode boundary statement and PhiSpec validation",
+    "probed_files": ["advanced_analysis/reasoner/frame_auditor.py"],
+    "expected_files": [
+      "advanced_analysis/reasoner/frame_auditor.py",
+      "advanced_analysis/reasoner/phi_validate.py"
+    ]
+  },
+  {
+    "id": "Q09_fuzzy_breaker",
+    "task_text": "Fix FuzzyCallBreaker line_edit hunk fingerprinting",
+    "probed_files": [],
+    "expected_files": ["advanced_analysis/reasoner/tool_dispatch.py"]
+  },
+  {
+    "id": "Q10_budget_tracker",
+    "task_text": "Fix BudgetTracker soft overrun accounting across node boundaries",
+    "probed_files": ["advanced_analysis/reasoner/budget.py"],
+    "expected_files": [
+      "advanced_analysis/reasoner/budget.py",
+      "advanced_analysis/reasoner/council.py"
+    ]
+  },
+  {
+    "id": "Q11_daemon_lock",
+    "task_text": "Fix WorkspaceDaemonLock stale PID recovery",
+    "probed_files": [],
+    "expected_files": [
+      "advanced_analysis/core/lockfile.py",
+      "advanced_analysis/server.py"
+    ]
+  },
+  {
+    "id": "Q12_diagnostics_diff",
+    "task_text": "Fix diff_diagnostics regression check after line_edit",
+    "probed_files": ["advanced_analysis/tools/diagnostics.py"],
+    "expected_files": [
+      "advanced_analysis/tools/diagnostics.py",
+      "advanced_analysis/tools/fs_tools.py"
+    ]
+  }
+]

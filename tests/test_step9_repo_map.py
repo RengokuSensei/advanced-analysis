@@ -3,17 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+import advanced_analysis  # noqa: E402
+from advanced_analysis.cli import EXIT_SUCCESS, main as cli_main  # noqa: E402
 from advanced_analysis.config import BackendConfig, EngineConfig  # noqa: E402
 from advanced_analysis.llm import MockModelAdapter, ModelResponse  # noqa: E402
 from advanced_analysis.reasoner import run_task  # noqa: E402
@@ -277,6 +281,40 @@ class TestRepoMap(unittest.TestCase):
             self.assertIn("main.py [read] -> a/utils.py, b/utils.py", rm.text)
             self.assertIn("class Item: sku: str, qty: int=1; label()", rm.text)
             self.assertNotIn("_cache", rm.text)
+
+    def test_reverse_caller_edge_idf_token_cli_map_and_version_sync(self) -> None:
+        self.assertEqual(advanced_analysis.__version__, "0.9.0rc1")
+        pyproject_txt = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        self.assertIn('version = "0.9.0rc1"', pyproject_txt)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "leaf.py").write_text("def check_token():\n    return 'magic_sentinel_xyz'\n", encoding="utf-8")
+            (root / "orchestrator.py").write_text(
+                "from leaf import check_token\ndef dispatch():\n    return check_token()\n",
+                encoding="utf-8",
+            )
+            (root / "noise.py").write_text("def unrelated():\n    return 0\n", encoding="utf-8")
+
+            # Probing callee surfaces caller via asymmetric reverse edge; IDF matches literal sentinel
+            rm = build_repo_map(root, task_text="Fix magic_sentinel_xyz bug", probed_files=["leaf.py"], max_chars=900)
+            ranked = [p for p, _ in rm.ranked_files]
+            self.assertEqual(ranked[0], "leaf.py")
+            self.assertEqual(ranked[1], "orchestrator.py")
+
+            # CLI `aa map` text & --json output
+            buf = io.StringIO()
+            with patch("sys.stdout", buf):
+                rc = cli_main(["map", "Fix magic_sentinel_xyz", "--root", str(root), "--json"])
+            self.assertEqual(rc, EXIT_SUCCESS)
+            payload = json.loads(buf.getvalue())
+            self.assertIn("leaf.py", payload["repo_map_files"][:2])
+            self.assertIn("orchestrator.py", payload["repo_map_files"][:2])
+
+            err_buf = io.StringIO()
+            with patch("sys.stderr", err_buf):
+                rc_bad = cli_main(["map", "--root", str(root / "missing_dir")])
+            self.assertNotEqual(rc_bad, EXIT_SUCCESS)
 
     def test_advisory_task_skips_repo_map_and_real_repo_smoke(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

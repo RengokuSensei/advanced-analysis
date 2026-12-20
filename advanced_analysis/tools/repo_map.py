@@ -89,6 +89,7 @@ class FileSummary:
     raw_imports: Tuple[Tuple[Optional[str], int, Tuple[str, ...]], ...]
     ref_counts: Dict[str, int]
     is_test: bool
+    text_tokens: FrozenSet[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -304,6 +305,12 @@ def _parse_python_file(rel_path: str, source: str) -> Optional[FileSummary]:
             if len(tok) > 2 and tok.lower() not in _STOP_TOKENS:
                 ref_counts[tok] += 1
 
+    text_tokens = frozenset(
+        m.group(0).lower()
+        for m in _TOKEN_RE.finditer(source)
+        if m.group(0).lower() not in _STOP_TOKENS
+    )
+
     return FileSummary(
         rel_path=rel_path,
         language="python",
@@ -312,6 +319,7 @@ def _parse_python_file(rel_path: str, source: str) -> Optional[FileSummary]:
         raw_imports=tuple(raw_imports),
         ref_counts=dict(ref_counts),
         is_test=_is_test_path(rel_path),
+        text_tokens=text_tokens,
     )
 
 
@@ -369,6 +377,7 @@ def _parse_generic_file(rel_path: str, source: str, ext: str) -> FileSummary:
         raw_imports=tuple(raw_imports),
         ref_counts=dict(ref_counts),
         is_test=_is_test_path(rel_path),
+        text_tokens=frozenset(k.lower() for k in ref_counts.keys()),
     )
 
 
@@ -510,7 +519,10 @@ def _build_weighted_graph(
                 continue
             target_defs = by_path[target].def_names
             sym_hits = sum(1 for n in names if n in target_defs)
-            row[target] = row.get(target, 0.0) + 2.0 + min(float(sym_hits), 4.0)
+            fwd_w = 2.0 + min(float(sym_hits), 4.0)
+            row[target] = row.get(target, 0.0) + fwd_w
+            # Asymmetric reverse edge lets probed/matched callees surface their direct callers
+            weights[target][u] = weights[target].get(u, 0.0) + (0.5 * fwd_w)
             if target not in seen_imp:
                 seen_imp.add(target)
                 import_edges[u].append(target)
@@ -544,9 +556,18 @@ def _personalization_vector(
     task_text: str,
     focus_files: Set[str],
     search_hit_files: Set[str],
-) -> Dict[str, float]:
+) -> Tuple[Dict[str, float], bool]:
     task_tokens = _extract_task_tokens(task_text)
+    n_files = max(1, len(summaries))
+    token_df: Counter[str] = Counter()
+    if task_tokens:
+        for s in summaries:
+            for tok in task_tokens:
+                if tok in s.text_tokens:
+                    token_df[tok] += 1
+
     raw: Dict[str, float] = {}
+    has_strong_signal = bool(focus_files or search_hit_files)
     for s in summaries:
         w = 0.08 if s.is_test else 0.2
         norm = s.rel_path
@@ -557,12 +578,26 @@ def _personalization_vector(
         stem = Path(norm).stem.lower()
         if stem in task_tokens:
             w += 6.0
+            has_strong_signal = True
         def_match = sum(1 for d in s.def_names if d.lower() in task_tokens)
         if def_match:
-            w += min(8.0, 2.5 * def_match)
+            w += min(12.0, 5.0 * def_match)
+            has_strong_signal = True
+        if task_tokens:
+            idf_score = 0.0
+            for tok in task_tokens:
+                df = token_df.get(tok, 0)
+                if 0 < df <= max(2, int(n_files * 0.4)) and tok in s.text_tokens:
+                    idf_score += math.log(1.0 + n_files / df)
+            if idf_score > 0.0:
+                # Test files get dampened text boost unless explicitly focused
+                test_scale = 0.25 if (s.is_test and norm not in focus_files) else 1.0
+                w += min(9.0, 1.5 * idf_score) * test_scale
+                if not s.is_test:
+                    has_strong_signal = True
         raw[norm] = w
     total = sum(raw.values()) or 1.0
-    return {k: v / total for k, v in raw.items()}
+    return {k: v / total for k, v in raw.items()}, has_strong_signal
 
 
 def _personalized_pagerank(
@@ -744,14 +779,15 @@ def build_repo_map(
     hit_set = {Path(str(p)).as_posix() for p in search_hit_files if Path(str(p)).as_posix() in all_paths}
 
     weights, edges = _build_weighted_graph(summaries)
-    pers = _personalization_vector(
+    pers, has_strong_signal = _personalization_vector(
         summaries,
         task_text=task_text,
         focus_files=focus_set,
         search_hit_files=hit_set,
     )
     nodes = [s.rel_path for s in summaries]
-    scores = _personalized_pagerank(nodes, weights, pers)
+    damping = 0.65 if has_strong_signal else 0.85
+    scores = _personalized_pagerank(nodes, weights, pers, damping=damping)
     ranked_list = sorted(((p, round(scores[p], 6)) for p in nodes), key=lambda kv: (-kv[1], kv[0]))
 
     by_path = {s.rel_path: s for s in summaries}

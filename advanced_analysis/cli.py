@@ -22,6 +22,7 @@ from advanced_analysis.reasoner import (
     run_task,
 )
 from advanced_analysis.safety.audit import AuditStore
+from advanced_analysis.tools.repo_map import HEAVY_MODEL_MAX_CHARS, SMALL_MODEL_MAX_CHARS, build_repo_map
 
 EXIT_SUCCESS = 0
 EXIT_ERROR = 1
@@ -605,7 +606,35 @@ def build_parser() -> argparse.ArgumentParser:
     _add_shared_run_flags(p_mcp)
     p_mcp.set_defaults(func=cmd_mcp)
 
+    p_map = sub.add_parser("map", help="Inspect the pure-stdlib AST/Personalized PageRank repo map.")
+    p_map.add_argument("task", nargs="?", default="", help="Optional task query for Personalized PageRank focus.")
+    p_map.add_argument("--root", default=".", help="Workspace root directory.")
+    p_map.add_argument("--max-chars", type=int, default=0, help="Character budget override (default 900, or 1800 with --heavy).")
+    p_map.add_argument("--heavy", action="store_true", help="Use heavy character budget (1800 chars).")
+    p_map.add_argument("--probed", action="append", default=[], help="Mark relative path as already probed/read (repeatable).")
+    p_map.add_argument("--json", action="store_true", help="Print JSON output.")
+    p_map.set_defaults(func=cmd_map)
+
     return parser
+
+
+def cmd_map(args: argparse.Namespace) -> int:
+    root = Path(args.root).resolve()
+    if not root.is_dir():
+        print(f"Error: workspace root is not a directory: {root}", file=sys.stderr)
+        return EXIT_ERROR
+    budget = int(args.max_chars) if int(args.max_chars) > 0 else (HEAVY_MODEL_MAX_CHARS if args.heavy else SMALL_MODEL_MAX_CHARS)
+    rm = build_repo_map(
+        root,
+        task_text=str(args.task or ""),
+        probed_files=list(args.probed or ()),
+        max_chars=budget,
+    )
+    if args.json:
+        print(json.dumps(rm.to_dict(), indent=2))
+    else:
+        print(rm.text if rm.text else "(repo map empty: fewer than 2 supported source files)")
+    return EXIT_SUCCESS
 
 
 def main(argv: list[str] | None = None) -> int:
