@@ -359,6 +359,24 @@ class TestRepoMap(unittest.TestCase):
         self.assertIn("advanced_analysis/reasoner/tool_dispatch.py", top_5)
         self.assertIn("advanced_analysis/safety/shellguard.py", rm_real.edges["advanced_analysis/reasoner/tool_dispatch.py"])
 
+    def test_parse_cache_invalidates_on_edit(self) -> None:
+        import os
+        from advanced_analysis.tools.repo_map import clear_parse_cache
+
+        clear_parse_cache()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            a = root / "alpha.py"
+            b = root / "beta.py"
+            a.write_text("def old_symbol():\n    return 1\n", encoding="utf-8")
+            b.write_text("from alpha import old_symbol\ndef use():\n    return old_symbol()\n", encoding="utf-8")
+            rm1 = build_repo_map(root, task_text="old_symbol")
+            self.assertIn("old_symbol", rm1.text)
+            a.write_text("def brand_new_symbol_xyz():\n    return 2\n", encoding="utf-8")
+            os.utime(a, ns=(a.stat().st_atime_ns, a.stat().st_mtime_ns + 10_000_000))
+            rm2 = build_repo_map(root, task_text="brand_new_symbol_xyz")
+            self.assertIn("brand_new_symbol_xyz", rm2.text)
+
 
 if __name__ == "__main__":
     unittest.main()

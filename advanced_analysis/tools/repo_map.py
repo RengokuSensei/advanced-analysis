@@ -6,6 +6,7 @@ import ast
 import math
 import os
 import re
+import threading
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,6 +23,17 @@ MAX_FILE_BYTES = 256 * 1024
 SMALL_MODEL_MAX_CHARS = 900
 HEAVY_MODEL_MAX_CHARS = 1800
 DEFAULT_MAX_CHARS = 1200
+MAX_PARSE_CACHE_ENTRIES = 1024
+
+# Thread-safe in-process mtime+size parse cache (inspired by freebuff's ParseCache) keyed by resolved path.
+_PARSE_CACHE_LOCK = threading.Lock()
+_PARSE_CACHE: Dict[str, Tuple[int, int, str, Optional[FileSummary]]] = {}
+
+
+def clear_parse_cache() -> None:
+    """Clear the in-process AST/symbol parse cache."""
+    with _PARSE_CACHE_LOCK:
+        _PARSE_CACHE.clear()
 
 _STOP_TOKENS = frozenset({
     "self", "cls", "init", "main", "get", "set", "run", "add", "pop", "keys",
@@ -731,24 +743,35 @@ def build_repo_map(
 
     for rel in rel_paths:
         p = root_res / rel
+        ext = p.suffix.lower()
+        cache_key = str(p)
         try:
             st = p.stat()
             if st.st_size > max_file_bytes:
                 continue
+            with _PARSE_CACHE_LOCK:
+                cached = _PARSE_CACHE.get(cache_key)
+            if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size and cached[2] == rel:
+                if cached[3] is not None:
+                    summaries.append(cached[3])
+                continue
             raw = p.read_bytes()
             if b"\x00" in raw[:1024]:
                 continue
-            source = raw.decode("utf-8", errors="strict" if p.suffix.lower() in PYTHON_EXTS else "ignore")
+            source = raw.decode("utf-8", errors="strict" if ext in PYTHON_EXTS else "ignore")
         except (OSError, UnicodeDecodeError):
             continue
 
-        ext = p.suffix.lower()
         if ext in PYTHON_EXTS:
-            parsed = _parse_python_file(rel, source)
-            if parsed is not None:
-                summaries.append(parsed)
+            parsed: Optional[FileSummary] = _parse_python_file(rel, source)
         else:
-            summaries.append(_parse_generic_file(rel, source, ext))
+            parsed = _parse_generic_file(rel, source, ext)
+        with _PARSE_CACHE_LOCK:
+            if len(_PARSE_CACHE) >= MAX_PARSE_CACHE_ENTRIES:
+                _PARSE_CACHE.clear()
+            _PARSE_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, rel, parsed)
+        if parsed is not None:
+            summaries.append(parsed)
 
     if len(summaries) < 2:
         ranked = tuple((s.rel_path, 1.0) for s in summaries)
