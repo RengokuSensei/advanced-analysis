@@ -1227,6 +1227,10 @@ class BuilderNode(Node):
                 "You are Builder. Use the provided tools to inspect, edit, and verify workspace files. "
                 "CRITICAL: Files listed under probed_files are ALREADY read; do NOT call read_file on them "
                 "and do NOT call diagnostics() before editing (write_file/line_edit check syntax automatically). "
+                "Keep the smallest complete change (reuse existing helpers -> stdlib -> minimum code; never cut "
+                "trust-boundary validation, data-loss guards, or security). Before editing a shared function, "
+                "check its callers and fix the root cause once; leave one small check/test for non-trivial new logic, "
+                "and state material assumptions instead of guessing. "
                 "Edit directly on Step 1 using write_file or line_edit (omit expected_hash when chaining edits), "
                 f"then run tests via run_shell before returning {{\"final\": ...}}. {tool_hint}"
             )
@@ -1491,7 +1495,9 @@ class BlindInspectorNode(InspectorNode):
         budgets = self.config.stage_a_budgets if self.config else {}
         if use_fast:
             fast_suffix = (
-                "\nAudit `edited_file_contents` and `shell_executions` against EVERY requirement and edge case in the prompt. "
+                "\nAudit `edited_file_contents` and `shell_executions` against EVERY requirement and edge case in the prompt, "
+                "including affected callers outside the diff, trust boundaries, and missing checks. "
+                "For each defect, state the problem, impact, and minimal fix. "
                 "Do NOT rubber-stamp passing tests if `edited_file_contents` violates or omits a requirement. "
                 'Return ONLY valid JSON: {"passed": bool, "defects": [str], "missing_sensor": str}.'
             )
@@ -1801,14 +1807,15 @@ class RefinerNode(Node):
             )
         elif prep_res.get("tests_required"):
             sys_prompt = (
-                "You are Refiner. Fix EVERY listed defect with minimal targeted edits (omit expected_hash; do NOT call "
+                "You are Refiner. Fix the root cause of EVERY listed defect once with minimal targeted edits "
+                "(check affected callers; keep validation and error handling intact; omit expected_hash; do NOT call "
                 "diagnostics() or re-read files already shown below), then run the workspace test command via run_shell "
                 "to verify your fix before returning {\"final\": ...}. Do not touch unrelated files."
             )
         else:
             sys_prompt = (
-                "You are Refiner. Fix EVERY listed defect cleanly using read_file/line_edit/write_file. "
-                "Do not touch unrelated files."
+                "You are Refiner. Fix the root cause of EVERY listed defect cleanly using read_file/line_edit/write_file "
+                "(check affected callers; keep validation and error handling intact). Do not touch unrelated files."
             )
         telemetry_snap = str(prep_res.get("telemetry_snapshot") or "")[:4000]
         probed_json = json.dumps(prep_res.get("probed_snapshots") or {}, indent=2)[:3500]

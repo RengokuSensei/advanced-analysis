@@ -63,6 +63,8 @@ def build_fresh_inspector_messages(
             content=(
                 "You are an independent Domain Inspector in a CLEAN ISOLATED CONTEXT. "
                 "Audit strictly against requirements, kill-gates, and executed telemetry. "
+                "Check affected callers outside the diff, trust boundaries, edge cases, and missing checks; "
+                "for each defect state the concrete problem, impact, and minimal fix. "
                 'Return JSON: {"passed": bool, "defects": [str], "missing_sensor": str}.'
             ),
         ),
