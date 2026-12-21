@@ -91,7 +91,19 @@ class TestStep6BMcpAndLockfile(unittest.TestCase):
             self.assertEqual(msgs[0]["result"]["serverInfo"]["name"], "advanced-analysis")
             self.assertIn("tools", msgs[0]["result"]["capabilities"])
             tool_names = [t["name"] for t in msgs[1]["result"]["tools"]]
-            self.assertEqual(tool_names, ["aa_run", "aa_status", "aa_resume", "aa_diagnostics", "aa_undo"])
+            self.assertEqual(
+                tool_names,
+                [
+                    "aa_run",
+                    "aa_status",
+                    "aa_resume",
+                    "aa_diagnostics",
+                    "aa_undo",
+                    "aa_memory_search",
+                    "aa_memory_stats",
+                    "aa_memory_route",
+                ],
+            )
             self.assertEqual(msgs[2]["result"], {})
             self.assertIn("[aa-mcp] ready", proc.stderr)
             self.assertFalse((Path(tmp) / ".aa_state" / ".daemon_lock").exists())

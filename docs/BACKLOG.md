@@ -30,7 +30,7 @@ Never combine results across commits into a single blended score:
 
 ## Quarantined Experiment Branch: `experiment/memory-prompts` (`98d1250`, local only)
 
-All 132/132 offline tests pass on `experiment/memory-prompts` (not pushed, not merged to `main`). All hardening fixes below are implemented on `98d1250` and remain **unchecked** only where live review / staged landing to `main` is still pending:
+All 8 hardening fixes were completed on `98d1250` and stage-landed locally onto `main` in 3 separate revertible commits (not pushed; `experiment/memory-prompts` kept intact as archive):
 
 - [x] Make memory opt-in / default-OFF (`--memory` / `AA_MEMORY=1`; gates always run with memory off).
 - [x] Drop `aa_memory_store` from MCP (keep MCP memory strictly read-only: `aa_memory_search`, `aa_memory_stats`, `aa_memory_route`, matching `mcp_shell_approval_forbidden`).
@@ -40,10 +40,10 @@ All 132/132 offline tests pass on `experiment/memory-prompts` (not pushed, not m
 - [x] Enforce `evidence_level == "verified"` and reject symlinked `memory.db` in `transfer_from`.
 - [x] Renormalize hybrid search weights (`0.80 * sem + 0.20 * trust`) when SQLite FTS5 is unavailable + unit test.
 - [x] Guard `_PARSE_CACHE` with `threading.Lock` in `advanced_analysis/tools/repo_map.py`.
-- [ ] **Staged landing order onto `main` (only after real-task friction justifies each stage):**
-  1. Cherry-pick thread-safe `ParseCache` (`repo_map.py` + cache invalidation test).
-  2. Test and review `ponytail` prompt/review edits (`council.py`, `messages.py`) on real tasks.
-  3. Merge hardened `memory.py` + opt-in CLI + read-only MCP (`aa_memory_search|stats|route`).
+- [x] **Staged landing order onto `main` (completed locally, revertible per commit):**
+  1. Thread-safe `ParseCache` (`a59fa8f`, `repo_map.py` + `test_step9_repo_map.py`).
+  2. `ponytail` prompt/review edits (`0eccd5b`, `core/messages.py`, `reasoner/council.py`).
+  3. Hardened `memory.py` + opt-in CLI + read-only MCP (`HEAD`, committed after this note).
 
 ---
 

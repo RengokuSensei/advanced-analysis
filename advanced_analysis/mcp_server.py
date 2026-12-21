@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional, Sequence, TextIO, Tuple
 from advanced_analysis import __version__
 from advanced_analysis.config import EngineConfig
 from advanced_analysis.core import WorkspaceDaemonLock
+from advanced_analysis.memory import MemoryStore
 from advanced_analysis.reasoner import load_pause, verify_pause_freshness
 from advanced_analysis.server import (
     SAFE_ID_RE,
@@ -129,6 +130,43 @@ MCP_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "path": {"type": "string", "description": "Optional workspace path check before reverting."},
                 "force": {"type": "boolean", "default": False, "description": "Force revert even if files changed externally."},
             },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "aa_memory_search",
+        "description": "Read-only search over workspace-scoped ReasoningBank memories (hybrid FTS5 BM25 + subword TF-IDF).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Search query text."},
+                "namespaces": {"type": "array", "items": {"type": "string"}, "description": "Optional namespace filter."},
+                "top_k": {"type": "integer", "minimum": 1, "maximum": 50, "default": 5},
+                "min_confidence": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.0},
+            },
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "aa_memory_stats",
+        "description": "Return counts, namespaces, FTS5 status, and recorded trajectory pass rate.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "aa_memory_route",
+        "description": "Advisory routing recommendation backed strictly by recorded trajectory outcomes.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task": {"type": "string", "description": "Task prompt to classify and match against past outcomes."},
+                "min_samples": {"type": "integer", "minimum": 1, "maximum": 100, "default": 3},
+            },
+            "required": ["task"],
             "additionalProperties": False,
         },
     },
@@ -324,6 +362,12 @@ class McpStdioServer:
             return self._tool_diagnostics(arguments)
         if name == "aa_undo":
             return self._tool_undo(arguments)
+        if name == "aa_memory_search":
+            return self._tool_memory_search(arguments)
+        if name == "aa_memory_stats":
+            return self._tool_memory_stats(arguments)
+        if name == "aa_memory_route":
+            return self._tool_memory_route(arguments)
         raise _JsonRpcParamsError(f"Unknown tool: {name}")
 
     def _tool_run(self, arguments: Dict[str, Any], msg_id: Any) -> Dict[str, Any]:
@@ -509,6 +553,42 @@ class McpStdioServer:
             force=force,
         )
         return _tool_result(payload, is_error=(http_status != HTTPStatus.OK))
+
+    def _tool_memory_search(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        query = arguments.get("query")
+        if not isinstance(query, str) or not query.strip():
+            raise _JsonRpcParamsError("aa_memory_search requires non-empty string 'query'.")
+        raw_ns = arguments.get("namespaces")
+        if raw_ns is not None and not (isinstance(raw_ns, list) and all(isinstance(x, str) for x in raw_ns)):
+            raise _JsonRpcParamsError("aa_memory_search 'namespaces' must be an array of strings.")
+        top_k = arguments.get("top_k", 5)
+        if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1 or top_k > 50:
+            raise _JsonRpcParamsError("aa_memory_search 'top_k' must be an integer between 1 and 50.")
+        min_c = arguments.get("min_confidence", 0.0)
+        if isinstance(min_c, bool) or not isinstance(min_c, (int, float)) or not (0.0 <= float(min_c) <= 1.0):
+            raise _JsonRpcParamsError("aa_memory_search 'min_confidence' must be between 0 and 1.")
+        try:
+            hits = MemoryStore(self.state.workspace_root).search(
+                query, namespaces=raw_ns or None, top_k=top_k, min_confidence=float(min_c)
+            )
+            return _tool_result({"ok": True, "hits": [h.to_dict() for h in hits]})
+        except ValueError as exc:
+            return _tool_result({"ok": False, "error": str(exc)}, is_error=True)
+
+    def _tool_memory_stats(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        if arguments:
+            raise _JsonRpcParamsError("aa_memory_stats takes no parameters.")
+        return _tool_result({"ok": True, **MemoryStore(self.state.workspace_root).stats()})
+
+    def _tool_memory_route(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        task = arguments.get("task")
+        if not isinstance(task, str) or not task.strip():
+            raise _JsonRpcParamsError("aa_memory_route requires non-empty string 'task'.")
+        min_s = arguments.get("min_samples", 3)
+        if isinstance(min_s, bool) or not isinstance(min_s, int) or min_s < 1 or min_s > 100:
+            raise _JsonRpcParamsError("aa_memory_route 'min_samples' must be an integer between 1 and 100.")
+        rec = MemoryStore(self.state.workspace_root).recommend_route(task, min_samples=min_s)
+        return _tool_result({"ok": True, **rec})
 
     def serve(self, in_stream: TextIO, out_stream: TextIO) -> int:
         """Read NDJSON requests from *in_stream* and write pure NDJSON responses to *out_stream*."""

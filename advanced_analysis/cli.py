@@ -22,6 +22,7 @@ from advanced_analysis.reasoner import (
     run_task,
 )
 from advanced_analysis.safety.audit import AuditStore
+from advanced_analysis.memory import DEFAULT_NAMESPACE, MemoryStore
 from advanced_analysis.tools.repo_map import HEAVY_MODEL_MAX_CHARS, SMALL_MODEL_MAX_CHARS, build_repo_map
 
 EXIT_SUCCESS = 0
@@ -142,6 +143,17 @@ def render_engine_receipt(out: Dict[str, Any], *, model: str = "") -> str:
     paused_s = float(budget.get("paused_s", 0.0))
     total_s = float(budget.get("total_wall_s", round(proc_s + paused_s, 3)))
 
+    if run_approvals:
+        lines_extra = [f"Run Approvals   : {'; '.join(run_app_parts)}"]
+    else:
+        lines_extra = []
+    mem_info = out.get("memory") or {}
+    if isinstance(mem_info, dict) and mem_info.get("recorded"):
+        lines_extra.append(
+            f"Memory          : cat={mem_info.get('category')} judged={mem_info.get('judged_memories', 0)} "
+            f"distilled={mem_info.get('distilled_key') or 'none'}"
+        )
+
     lines = [
         "=== ENGINE RECEIPT ===",
         f"Run ID          : {out.get('tx_id', 'n/a')} | Status: {out.get('status')} | Tier: {tier}" + (f" | Model: {model}" if model else ""),
@@ -156,7 +168,7 @@ def render_engine_receipt(out: Dict[str, Any], *, model: str = "") -> str:
         *node_lines[:7],
         f"Timing          : processing_s={proc_s:.2f}s | paused_s={paused_s:.2f}s | total_wall_s={total_s:.2f}s (calls={budget.get('llm_calls', 0)})",
         f"Assumptions/Unv : {'; '.join(assumptions) if assumptions else 'None'}",
-        *( [f"Run Approvals   : {'; '.join(run_app_parts)}"] if run_app_parts else [] ),
+        *lines_extra,
         f"Trace File      : {out.get('trace_path', 'n/a')}",
     ]
     return "\n".join(lines)
@@ -326,6 +338,7 @@ def _make_cfg(
     builder_thinking: bool = False,
     tier2_url: str = "",
     tier2_model: str = "",
+    enable_memory: bool = False,
 ) -> EngineConfig:
     cfg = EngineConfig.for_profile(profile)  # type: ignore[arg-type]
     if base_url:
@@ -350,6 +363,8 @@ def _make_cfg(
         cfg.enable_axiom_breaker = True
     if builder_thinking:
         cfg.builder_enable_thinking = True
+    if enable_memory:
+        cfg.enable_memory = True
     cfg.apply_heavy_defaults()
     return cfg
 
@@ -367,6 +382,7 @@ def _cfg_from_args(args: argparse.Namespace) -> EngineConfig:
         getattr(args, "builder_thinking", False),
         getattr(args, "tier2_url", ""),
         getattr(args, "tier2_model", ""),
+        getattr(args, "memory", False),
     )
 
 
@@ -539,6 +555,7 @@ def _add_shared_run_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("--receipt", action="store_true", help="Print structured Engine Receipt below final output.")
     p.add_argument("--json", action="store_true", help="Print full JSON result instead of stealth text.")
     p.add_argument("--quiet", action="store_true", help="Suppress stderr progress ticker.")
+    p.add_argument("--memory", action="store_true", help="Opt-in: enable ReasoningBank persistent memory retrieval/learning for this run (default OFF).")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -615,7 +632,156 @@ def build_parser() -> argparse.ArgumentParser:
     p_map.add_argument("--json", action="store_true", help="Print JSON output.")
     p_map.set_defaults(func=cmd_map)
 
+    p_mem = sub.add_parser("memory", help="Manage workspace-scoped ReasoningBank memory & routing outcomes.")
+    mem_sub = p_mem.add_subparsers(dest="memory_cmd")
+
+    pm_store = mem_sub.add_parser("store", help="Store or update a secret-redacted memory entry.")
+    pm_store.add_argument("key")
+    pm_store.add_argument("value")
+    pm_store.add_argument("--namespace", default=DEFAULT_NAMESPACE)
+    pm_store.add_argument("--tags", default="", help="Comma-separated tags.")
+    pm_store.add_argument("--confidence", type=float, default=0.8)
+    pm_store.add_argument("--ttl-days", type=float, default=0.0)
+    pm_store.add_argument("--root", default=".")
+    pm_store.add_argument("--json", action="store_true")
+
+    pm_search = mem_sub.add_parser("search", help="Hybrid FTS5 + subword/char-ngram TF-IDF search.")
+    pm_search.add_argument("query")
+    pm_search.add_argument("--namespace", action="append", default=[])
+    pm_search.add_argument("--top-k", type=int, default=5)
+    pm_search.add_argument("--min-confidence", type=float, default=0.0)
+    pm_search.add_argument("--root", default=".")
+    pm_search.add_argument("--json", action="store_true")
+
+    pm_list = mem_sub.add_parser("list", help="List recent non-expired memories.")
+    pm_list.add_argument("--namespace", default="")
+    pm_list.add_argument("--limit", type=int, default=25)
+    pm_list.add_argument("--root", default=".")
+    pm_list.add_argument("--json", action="store_true")
+
+    pm_del = mem_sub.add_parser("delete", help="Delete a memory entry by key.")
+    pm_del.add_argument("key")
+    pm_del.add_argument("--namespace", default=DEFAULT_NAMESPACE)
+    pm_del.add_argument("--root", default=".")
+
+    pm_stats = mem_sub.add_parser("stats", help="Show memory counts, namespaces, and trajectory pass rate.")
+    pm_stats.add_argument("--root", default=".")
+    pm_stats.add_argument("--json", action="store_true")
+
+    pm_route = mem_sub.add_parser("route", help="Advisory routing recommendation from recorded trajectories.")
+    pm_route.add_argument("task")
+    pm_route.add_argument("--min-samples", type=int, default=3)
+    pm_route.add_argument("--root", default=".")
+    pm_route.add_argument("--json", action="store_true")
+
+    pm_cons = mem_sub.add_parser("consolidate", help="Expire TTLs, decay stale items, dedup, and enforce caps.")
+    pm_cons.add_argument("--root", default=".")
+    pm_cons.add_argument("--json", action="store_true")
+
+    pm_xfer = mem_sub.add_parser("transfer", help="Read-only import of high-confidence patterns from another repo.")
+    pm_xfer.add_argument("--from", dest="source_root", required=True)
+    pm_xfer.add_argument("--namespace", action="append", default=[])
+    pm_xfer.add_argument("--min-confidence", type=float, default=0.7)
+    pm_xfer.add_argument("--root", default=".")
+    pm_xfer.add_argument("--json", action="store_true")
+
+    p_mem.set_defaults(func=cmd_memory)
+
     return parser
+
+
+def cmd_memory(args: argparse.Namespace) -> int:
+    subcmd = getattr(args, "memory_cmd", "") or ""
+    if not subcmd:
+        print("Error: specify a memory subcommand (store|search|list|delete|stats|route|consolidate|transfer).", file=sys.stderr)
+        return EXIT_ERROR
+    root = Path(args.root).resolve()
+    store = MemoryStore(root)
+    try:
+        if subcmd == "store":
+            tags = [t.strip() for t in str(args.tags).split(",") if t.strip()]
+            ttl_s = float(args.ttl_days) * 86400.0 if float(args.ttl_days) > 0 else None
+            entry = store.store(
+                args.key,
+                args.value,
+                namespace=args.namespace,
+                tags=tags,
+                confidence=args.confidence,
+                ttl_seconds=ttl_s,
+            )
+            if args.json:
+                print(json.dumps(entry.to_dict(), indent=2))
+            else:
+                print(f"Stored [{entry.namespace}] {entry.key} (id={entry.id}, c={entry.confidence:.2f})")
+            return EXIT_SUCCESS
+        if subcmd == "search":
+            nss = list(args.namespace) if args.namespace else None
+            hits = store.search(args.query, namespaces=nss, top_k=args.top_k, min_confidence=args.min_confidence)
+            if args.json:
+                print(json.dumps([h.to_dict() for h in hits], indent=2))
+            elif not hits:
+                print("(no matching memories)")
+            else:
+                for h in hits:
+                    val = sanitize_terminal_text(" ".join(h.value.split()))
+                    print(f"[{h.namespace}] {h.key} (score={h.score:.3f} c={h.confidence:.2f} {h.evidence_level}): {val[:180]}")
+            return EXIT_SUCCESS
+        if subcmd == "list":
+            entries = store.list_entries(namespace=(args.namespace or None), limit=args.limit)
+            if args.json:
+                print(json.dumps([e.to_dict() for e in entries], indent=2))
+            elif not entries:
+                print("(memory store empty)")
+            else:
+                for e in entries:
+                    val = sanitize_terminal_text(" ".join(e.value.split()))
+                    print(f"[{e.namespace}] {e.key} (c={e.confidence:.2f} uses={e.uses} {e.evidence_level}): {val[:140]}")
+            return EXIT_SUCCESS
+        if subcmd == "delete":
+            removed = store.delete(args.key, namespace=args.namespace)
+            print(f"Deleted: {removed}")
+            return EXIT_SUCCESS if removed else EXIT_ERROR
+        if subcmd == "stats":
+            st = store.stats()
+            if args.json:
+                print(json.dumps(st, indent=2))
+            else:
+                print(
+                    f"Memory DB: {st['db_path']} (exists={st['exists']}, fts5={st['fts5_enabled']})\n"
+                    f"Entries: {st['total_memories']} | Trajectories: {st['total_trajectories']} | Pass rate: {st['pass_rate']}"
+                )
+                for ns, info in st["namespaces"].items():
+                    print(f"  - {ns}: count={info['count']} avg_confidence={info['avg_confidence']:.3f}")
+            return EXIT_SUCCESS
+        if subcmd == "route":
+            rec = store.recommend_route(args.task, min_samples=args.min_samples)
+            if args.json:
+                print(json.dumps(rec, indent=2))
+            else:
+                print(
+                    f"Category: {rec['category']} | Confidence: {rec['confidence']} (samples={rec['samples']}) | "
+                    f"Recommended: {rec.get('recommendation') or 'none'}"
+                )
+                for rt in rec["routes"]:
+                    print(
+                        f"  - {rt['route']}: n={rt['samples']} pass={rt['pass_rate']:.2f} "
+                        f"avg_lat={rt['avg_latency_ms']:.0f}ms avg_tok={rt['avg_tokens']:.0f}"
+                    )
+            return EXIT_SUCCESS
+        if subcmd == "consolidate":
+            res = store.consolidate()
+            print(json.dumps(res, indent=2))
+            return EXIT_SUCCESS
+        if subcmd == "transfer":
+            nss = list(args.namespace) if args.namespace else ["patterns"]
+            res = store.transfer_from(Path(args.source_root), namespaces=nss, min_confidence=args.min_confidence)
+            print(json.dumps(res, indent=2))
+            return EXIT_SUCCESS
+    except (ValueError, FileNotFoundError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    print(f"Error: unknown memory subcommand: {subcmd}", file=sys.stderr)
+    return EXIT_ERROR
 
 
 def cmd_map(args: argparse.Namespace) -> int:

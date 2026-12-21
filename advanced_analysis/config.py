@@ -212,6 +212,9 @@ class EngineConfig:
     enable_two_stage_json: bool = True
     enable_axiom_breaker: bool = False
     allow_pairwise_llm: bool = False
+    enable_memory: bool = field(
+        default_factory=lambda: os.environ.get("AA_MEMORY", "0").strip().lower() in ("1", "true", "yes", "on")
+    )
     stage_a_budgets: Dict[str, int] = field(default_factory=lambda: dict(DEFAULT_STAGE_A_BUDGETS))
     tier_budgets: Dict[int, Dict[str, float]] = field(default_factory=load_tier_budgets)
     skill_path: Path = Path(".agents/skills/advanced-analysis/SKILL.md")
