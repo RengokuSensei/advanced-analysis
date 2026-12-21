@@ -1,0 +1,83 @@
+# Engineering Backlog & Saved Repo Registry
+
+## Standing Stop Rule
+
+Stop when the assigned task completes and its tests pass. Do not start exploratory work (cloning repos, porting features, benchmarking alternatives) in the same session. Record ideas in `docs/BACKLOG.md` and mention them in the report instead of implementing them.
+
+---
+
+## Current Baseline Status (Strictly Per Commit)
+
+Never combine results across commits into a single blended score:
+
+- **`v0.7.0-rc1` (`e7aa4c4`):** `2/10` (`D1-T2`, `D2-T4`), `0/10` false `checks_passed`, `1` crash (`Unseen-1` `cli_rc_1`).
+- **`bdf1cf5` (`Jan-v3.5-4B`, `D2-T4` on `9B`):** `2/10` (`D1-T2`, `D3-T2`), `1` false pass (`Unseen-2`, pre-`self_tests_passed`).
+- **`v0.8.0-rc2` (`03c7018`):** `D1-T1` passed standalone on `Jan-v3.5-4B` (`113.73s`, `reviewed_only`, `no_breaker=True`); `Qwen3.5-9B --heavy` `4/10` (`D1-T2`, `D1-T3a`, `Unseen-1`, `Unseen-3`), `0` false passes.
+- **`v0.8.0-rc3` (`823530f`, targeted `--approve-for-run` on `9B`):** `D3-T2` `PASS` (`104.16s`), `D2-T3` `TIMEOUT` (`953.57s`).
+- **`v0.9.0-rc1` / `a812d1c` (`repo_map`):** `119/119` offline tests on `main`; 2-file live smoke `0/2` (`D1-T3a`, `D2-T4`); unmeasured on a full 4B gate.
+
+---
+
+## Quarantined Experiment Branch: `experiment/memory-prompts` (`98d1250`, local only)
+
+All 132/132 offline tests pass on `experiment/memory-prompts` (not pushed, not merged to `main`). All hardening fixes below are implemented on `98d1250` and remain **unchecked** only where live review / staged landing to `main` is still pending:
+
+- [x] Make memory opt-in / default-OFF (`--memory` / `AA_MEMORY=1`; gates always run with memory off).
+- [x] Drop `aa_memory_store` from MCP (keep MCP memory strictly read-only: `aa_memory_search`, `aa_memory_stats`, `aa_memory_route`, matching `mcp_shell_approval_forbidden`).
+- [x] Eliminate self-poisoning structurally: `DISTILL` stores structured metadata only (category, tier, model, normalized filenames, recognized test runner, deterministic defect codes) — no raw `task_text` or raw `defects[0]` free text.
+- [x] Fence injected hints inside `<untrusted_memory_data>` with `html.escape` XML escaping and control-char stripping.
+- [x] Enforce `checks_passed`-only trust-tier gating in BOTH `recommend_route` (`verified_passes >= min_samples` and `pass_rate > 0.0`) AND `retrieve_context` (`evidence_level == "verified"`).
+- [x] Enforce `evidence_level == "verified"` and reject symlinked `memory.db` in `transfer_from`.
+- [x] Renormalize hybrid search weights (`0.80 * sem + 0.20 * trust`) when SQLite FTS5 is unavailable + unit test.
+- [x] Guard `_PARSE_CACHE` with `threading.Lock` in `advanced_analysis/tools/repo_map.py`.
+- [ ] **Staged landing order onto `main` (only after real-task friction justifies each stage):**
+  1. Cherry-pick thread-safe `ParseCache` (`repo_map.py` + cache invalidation test).
+  2. Test and review `ponytail` prompt/review edits (`council.py`, `messages.py`) on real tasks.
+  3. Merge hardened `memory.py` + opt-in CLI + read-only MCP (`aa_memory_search|stats|route`).
+
+---
+
+## Saved Repository Registry (14 Repos)
+
+Keep `advanced-analysis` pure Python stdlib (`dependencies = []`). Revisit each parked/watched repo only when the unlock condition is met.
+
+### High Priority / Active Ideas
+| Repository | License | Status | Useful Features & Unlock Condition |
+| :--- | :--- | :--- | :--- |
+| [ruvnet/ruflo](https://github.com/ruvnet/ruflo.git) | `MIT` | **Ported (hardened on `experiment/memory-prompts`)** | Pure-stdlib ReasoningBank (`RETRIEVE -> JUDGE -> DISTILL -> CONSOLIDATE`), hybrid SQLite FTS5 + subword/char-3gram TF-IDF, secret redaction, outcome-backed routing, read-only transfer. **Later:** parallel git-worktree swarms only when using multi-slot/cloud endpoints (`max_concurrent_llm > 1`). **Skip:** `@ruvector/*` Node/WASM, MicroLoRA, HNSW, 314-tool plugin marketplace, phone relay, multi-machine federation. |
+| [DietrichGebert/ponytail](https://github.com/DietrichGebert/ponytail.git) | `MIT` | **Ported (on `experiment/memory-prompts`)** | Minimal-complete-change ladder (reuse → stdlib → minimum code; never cut validation/security/data-loss guards), grep callers before editing, root-cause-once, small check for non-trivial logic, outside-the-diff review. |
+| [JustVugg/colibri](https://github.com/JustVugg/colibri.git) | `Apache-2.0` | **Probed read-only (`~/colibri`, 84M kept on `/`)** | Pure-C MoE/GGUF engine (`bonsai-27b`, `inkling2-mini-iq2`, `qwen3-coder-q3`). CPU-only estimates (`bonsai-27b` ~2.3 tok/s, `inkling2-mini-iq2` ~5.7 tok/s) were slower than local `Qwen3.5-9B` (~9.4 tok/s). **Unlock:** install CUDA toolkit (`nvcc`) or Vulkan dev headers, re-run `./start-here.sh --list`, and download onto `/` (never `/mnt/adi`) only if GPU speeds beat `~9.4 tok/s`. |
+
+### Medium / Watch List
+| Repository | License | Status | Notes |
+| :--- | :--- | :--- | :--- |
+| [CodebuffAI/freebuff](https://github.com/CodebuffAI/freebuff.git) | `Apache-2.0` | **Compared (`ParseCache` kept on branch)** | Kept bounded mtime+size `ParseCache` (`~9x` faster `eval_repo_map.py`: `4521ms → ~496ms`, `~112–135ms` warm). Rejected `sym_rev` (tied), `ext_call_log` (regressed MRR/Hit@1), and `hub_damp` (regressed R@5). Do not use hosted CLI on private repos (ad-funded cloud). |
+| [magnitudedev/magnitude](https://github.com/magnitudedev/magnitude.git) | `Apache-2.0` | **Watch list** | Rust GPU/RAM/SSD streaming engine. Benchmark only after `colibri` GPU check; do not double-download large weights (`50G` free on `/`). |
+| [ShinMegamiBoson/lookatmyquant](https://github.com/ShinMegamiBoson/lookatmyquant.git) | `MIT` | **Watch list** | Trellis quantization compiler. Watch for `<3.5 GB` CUDA Qwen3.5 checkpoints. |
+
+### Low / Skip
+| Repository | License | Status | Reason |
+| :--- | :--- | :--- | :--- |
+| [multica-ai/andrej-karpathy-skills](https://github.com/multica-ai/andrej-karpathy-skills.git) | None | Concept only | No license (do not copy text); principles largely covered by MIT `ponytail`. |
+| [NVIDIA-NeMo/Nemotron](https://github.com/NVIDIA-NeMo/Nemotron.git) | `Apache-2.0` | Skip locally | 30B–550B models exceed 4 GiB VRAM natively (usable only via remote API / MoE streaming). |
+| [mankidev/antialgorithm](https://github.com/mankidev/antialgorithm.git) | `MIT` | Separate use only | Creative ideation skill; not for coding/bugfix harness. |
+| [notedit/happy-skills](https://github.com/notedit/happy-skills.git) | `MIT` | Skip | Overlaps existing skills. |
+| [ComposioHQ/awesome-claude-skills](https://github.com/ComposioHQ/awesome-claude-skills.git) | Missing / inconsistent | Skip | Pushes external SaaS MCP auth; unclear license metadata. |
+| [VAST-AI-Research/UniRig](https://github.com/VAST-AI-Research/UniRig.git) | `MIT` | Skip | Unrelated 3D auto-rigging. |
+| [zhojyu/nedo](https://github.com/zhojyu/nedo) | `Apache-2.0` | Skip | Unrelated cloth/physics solver (RTX 4090 / CUDA 12). |
+| [usebondery/bondery](https://github.com/usebondery/bondery.git) | `AGPL-3.0` | Skip | Unrelated TypeScript CRM + AGPL-3.0. |
+
+---
+
+## `freellmapi.service` Operational Notes (Dec 21, 2026)
+
+- Local OpenAI-compatible router active at `http://127.0.0.1:3001/v1` (354 routed models, free third-party providers).
+- **Privacy rule:** never send secrets, API keys, or private repo code through free third-party endpoints. Use strictly for public/open-source design review or non-sensitive tests.
+- **Observed health during Dec 21 review:** `DeepSeek-V4.1-Flash-1017` and `gpt-oss-120b` responded cleanly (caught XML delimiter breakout escaping and `transfer_from` symlink/verified-only gating). `nemotron-3-ultra-550b` returned `400 DEGRADED` on NVIDIA & Kilo; `glm-5.3-flash`, `minimax-m3.1-flash`, `auto`, and `fusion` timed out at `40–55s`. Use `>= 60s` timeouts and response-size caps (`urllib`, stdlib only).
+
+---
+
+## Next Practical Steps (Before Touching More Repos)
+
+- Run **5 real tasks** through `aa serve` on `main` (or return to FrameForge on tablet) so future engineering choices come from real friction, not READMEs.
+- Keep Termux Python `sqlite3` / `FTS5` verification on the list when next running on-device tests (CI covers Linux/macOS Python 3.11–3.12 only).
