@@ -71,6 +71,7 @@ class EnvProbe:
             return dict(self._static_cache)
 
         bins = {name: (shutil.which(name) is not None) for name in self.STATIC_BINS}
+        python_cmd = "python3" if bins.get("python3") else ("python" if shutil.which("python") else "")
         # Passive existence checks for rooted Android binaries without executing su/sudo
         bins["magisk"] = bins["magisk"] or safe_path_exists("/data/adb/magisk")
         bins["ksud"] = (
@@ -89,6 +90,7 @@ class EnvProbe:
             "os_name": platform.system(),
             "arch": platform.machine(),
             "python_version": platform.python_version(),
+            "python_cmd": python_cmd,
             "is_termux_android": is_termux,
             "cwd": str(self.root),
             "binaries": bins,

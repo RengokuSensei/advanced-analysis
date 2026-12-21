@@ -1245,6 +1245,8 @@ class BuilderNode(Node):
                 if self.config.backend.supports_tools
                 else 'Output JSON {"tool": "<name>", "args": {...}} or {"final": "..."}.'
             )
+            python_cmd = str((prep_res["scout"].get("env_static") or {}).get("python_cmd") or "").strip()
+            py_hint = f" (use `{python_cmd}` for Python commands)" if python_cmd else ""
             sys_prompt = (
                 "You are Builder. Use the provided tools to inspect, edit, and verify workspace files. "
                 "CRITICAL: Files listed under probed_files are ALREADY read; do NOT call read_file on them "
@@ -1254,7 +1256,7 @@ class BuilderNode(Node):
                 "check its callers and fix the root cause once; leave one small check/test for non-trivial new logic, "
                 "and state material assumptions instead of guessing. "
                 "Edit directly on Step 1 using write_file or line_edit (omit expected_hash when chaining edits), "
-                f"then run tests via run_shell before returning {{\"final\": ...}}. {tool_hint}"
+                f"then run tests via run_shell{py_hint} before returning {{\"final\": ...}}. {tool_hint}"
             )
         explicit_targets = list(
             prep_res.get("prior_explicit_targets")
@@ -1319,13 +1321,17 @@ class BuilderNode(Node):
         vision_model = await _resolve_heavy_vision_route(
             self.runtime, self.config, has_media=has_media, node=self.name,
         )
-        scout_brief = json.dumps({
+        scout_python_cmd = str((prep_res["scout"].get("env_static") or {}).get("python_cmd") or "").strip()
+        scout_brief_obj: Dict[str, Any] = {
             "workspace_files": scout_ws_files[:25],
             "already_read_paths": list(probed_compact.keys()),
             "probed_files": probed_compact,
             "probed_media": dict(prep_res["scout"].get("probed_media", {})),
             "git_status": prep_res["scout"].get("git_status", ""),
-        })
+        }
+        if scout_python_cmd:
+            scout_brief_obj["python_cmd"] = scout_python_cmd
+        scout_brief = json.dumps(scout_brief_obj)
         plan_note = ""
         if prep_res["plan"].get("phi_spec"):
             plan_note = f"\n\nPHI PLAN:\n{json.dumps(prep_res['plan']['phi_spec'], default=str)}"
@@ -1731,6 +1737,7 @@ class RefinerNode(Node):
             "scout_ws_files": list(scout_ns.get("workspace_files") or ()),
             "ws_truncated": bool(scout_ns.get("workspace_truncated", False)),
             "repo_map": str(scout_ns.get("repo_map") or "")[:SMALL_MODEL_MAX_CHARS],
+            "python_cmd": str((scout_ns.get("env_static") or {}).get("python_cmd") or "").strip(),
         }
 
     async def exec(self, prep_res: Dict[str, Any]) -> Dict[str, Any]:
@@ -1828,18 +1835,20 @@ class RefinerNode(Node):
             bool(defects)
             and all("workspace test suite was not executed" in str(d) or "cutoff stub" in str(d) for d in defects)
         )
+        py_cmd_ref = str(prep_res.get("python_cmd") or "").strip()
+        py_note_ref = f" Use `{py_cmd_ref}` for Python commands." if py_cmd_ref else ""
         if prep_res.get("tests_required") and only_missing_tests:
             sys_prompt = (
                 "You are Refiner. Do NOT call diagnostics() or read_file() on files already shown below, and do NOT "
                 "rewrite working code unnecessarily. Immediately run the workspace test command via run_shell on Step 1; "
-                "only edit a file if a test fails, then re-run run_shell before returning {\"final\": ...}."
+                f"only edit a file if a test fails, then re-run run_shell before returning {{\"final\": ...}}.{py_note_ref}"
             )
         elif prep_res.get("tests_required"):
             sys_prompt = (
                 "You are Refiner. Fix the root cause of EVERY listed defect once with minimal targeted edits "
                 "(check affected callers; keep validation and error handling intact; omit expected_hash; do NOT call "
                 "diagnostics() or re-read files already shown below), then run the workspace test command via run_shell "
-                "to verify your fix before returning {\"final\": ...}. Do not touch unrelated files."
+                f"to verify your fix before returning {{\"final\": ...}}. Do not touch unrelated files.{py_note_ref}"
             )
         else:
             sys_prompt = (
@@ -2729,9 +2738,6 @@ def _extract_final_outcome(
             outcome["checkpoint_id"] = budget_out["checkpoint_id"]
         if budget_out.get("pause"):
             outcome["pause"] = budget_out["pause"]
-    trace_path = _write_trace_file(session.root, tx_id, outcome)
-    outcome["trace_path"] = str(trace_path)
-
     mem_enabled = bool(config and getattr(config, "enable_memory", False))
     if mem_enabled and final_status in ("completed", "failed") and int(gate.get("tier", 1)) >= 1:
         try:
@@ -2765,6 +2771,9 @@ def _extract_final_outcome(
             )
         except Exception as exc:
             outcome["memory"] = {"recorded": False, "reason": f"error:{type(exc).__name__}"}
+
+    trace_path = _write_trace_file(session.root, tx_id, outcome)
+    outcome["trace_path"] = str(trace_path)
     return outcome
 
 

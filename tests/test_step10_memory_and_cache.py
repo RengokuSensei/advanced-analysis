@@ -342,6 +342,8 @@ class TestCouncilMemoryIntegration(unittest.TestCase):
             )
             self.assertEqual(out["status"], "completed")
             self.assertIn("smallest complete change", seen["builder_sys"])
+            self.assertIn("python3", seen["builder_sys"])
+            self.assertIn('"python_cmd": "python3"', seen["builder_user"])
             self.assertIn("outside the diff", seen["inspector"])
             self.assertIn("<untrusted_memory_data>", seen["builder_user"])
             self.assertIn("&lt;/untrusted_memory_data&gt;", seen["builder_user"])
@@ -349,6 +351,8 @@ class TestCouncilMemoryIntegration(unittest.TestCase):
             self.assertNotIn("calc-add-lesson", seen["inspector"])
             self.assertTrue(out["memory"]["recorded"])
             self.assertEqual(out["memory"]["judged_memories"], 1)
+            trace_saved = json.loads(Path(out["trace_path"]).read_text(encoding="utf-8"))
+            self.assertEqual(trace_saved["memory"], out["memory"])
 
     def test_inspector_helper_includes_caller_review(self) -> None:
         msgs = build_fresh_inspector_messages(requirements="req", kill_gates=["g1"], artifact="a")
