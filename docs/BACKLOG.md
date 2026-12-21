@@ -4,6 +4,16 @@
 
 Stop when the assigned task completes and its tests pass. Do not start exploratory work (cloning repos, porting features, benchmarking alternatives) in the same session. Record ideas in `docs/BACKLOG.md` and mention them in the report instead of implementing them.
 
+## External Model Advice Rule (`freellmapi.service`)
+
+Always seek second-opinion advice from the shortlisted `freellmapi.service` models on non-trivial design/security/review decisions — **never take their output at face value**. Independently verify every claim against the codebase, tests, and host reality; local evidence-backed judgment always wins. (See [.agents/rules/external-model-advice.md](../.agents/rules/external-model-advice.md).)
+
+- **Shortlist (query 1–2 sequentially; never fan out in parallel to avoid `429`):**
+  - Fast check: `llama-3.3-70b` (`Meta-Llama-3_3-70B-Instruct`, `~390ms`)
+  - Deep reasoning: `qwen3.5-397b` (`Qwen3.5-397B-A17B`, `~1.6s`, `max_tokens >= 700`)
+  - Backup code/security: `deepseek-v4.1-flash-1017`, `gpt-oss-120b`
+  - Skip for routine calls: `nemotron-3-ultra-550b` (`400 DEGRADED`), `auto`/`fusion` (`>55s`), `glm-5.3-flash`/`minimax-m3.1-flash` (`>40s`), `llama-3.3-70b-fp8-fast`/`qwen3-coder`/`qwen3-235b-a22b-instruct-2507` (`503`).
+
 ---
 
 ## Current Baseline Status (Strictly Per Commit)
