@@ -1,7 +1,7 @@
 # External Model Advice Rule (`freellmapi.service`)
 
 - **Rule:** Seek second-opinion advice from the shortlisted `freellmapi.service` models (`http://127.0.0.1:3001/v1`) on non-trivial architectural, security, or debugging decisions — **never take their output at face value**. Every claim, bug report, or fix suggestion must be independently verified against the actual codebase, tests, and host constraints before acting. Your own evidence-backed judgment takes priority.
-- **Privacy:** Never send secrets, API keys, tokens, or private repository code to free third-party endpoints.
+- **Privacy & approval:** Only send public or already-pushed code to `freellmapi.service` endpoints — never send secrets, API keys, tokens, proprietary code, or private workspace files. Free third-party endpoints may log prompts; require explicit user approval before sending any prompt outside this machine.
 - **Query discipline:** Query **1–2 shortlisted models sequentially** (never fan out 4–5 in parallel, which trips free-tier `429` cooldowns). Use `>= 60s` timeout if calling deep/reasoning models and cap response size.
 - **Project shortlist (probed Dec 21, 2026):**
   - Primary fast check: `llama-3.3-70b` (`Meta-Llama-3_3-70B-Instruct`, `~390ms`)

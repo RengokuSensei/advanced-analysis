@@ -2,7 +2,7 @@
 
 ## Standing Stop Rule
 
-Stop when the assigned task completes and its tests pass. Do not start exploratory work (cloning repos, porting features, benchmarking alternatives) in the same session. Record ideas in `docs/BACKLOG.md` and mention them in the report instead of implementing them.
+Stop when the assigned task completes and its tests pass. **Do not `git push`, `git tag`, clone repos, port features, or start exploratory work without explicit user approval.** Record ideas in `docs/BACKLOG.md` and mention them in the report instead of implementing them.
 
 ## External Model Advice Rule (`freellmapi.service`)
 
@@ -25,6 +25,7 @@ Never combine results across commits into a single blended score:
 - **`v0.8.0-rc2` (`03c7018`):** `D1-T1` passed standalone on `Jan-v3.5-4B` (`113.73s`, `reviewed_only`, `no_breaker=True`); `Qwen3.5-9B --heavy` `4/10` (`D1-T2`, `D1-T3a`, `Unseen-1`, `Unseen-3`), `0` false passes.
 - **`v0.8.0-rc3` (`823530f`, targeted `--approve-for-run` on `9B`):** `D3-T2` `PASS` (`104.16s`), `D2-T3` `TIMEOUT` (`953.57s`).
 - **`v0.9.0-rc1` / `a812d1c` (`repo_map`):** `119/119` offline tests on `main`; 2-file live smoke `0/2` (`D1-T3a`, `D2-T4`); unmeasured on a full 4B gate.
+- **`v0.9.0-rc2` (`fc1d141`, repo map + `ParseCache` + `ponytail` prompts + hardened opt-in memory + `python_cmd` hint):** `133/133` offline tests on `main`. Full 4B/9B gates were **not** re-run. Spot checks (memory OFF, `Jan-v3.5-4B`): `D1-T1` `PASS` (`195.95s`, `reviewed_only`, `3` calls, `no_breaker=True`); `Unseen-2` `budget_exceeded`/`unverified` (`315.54s`, `0` false `checks_passed`, `ext_rc=1 own_ok=False` — note `self_tests_passed` path itself was not triggered live in this run). Separate live `--memory` smoke on `Qwen3.5-9B` (`243e857`, scratch workspace): 2/2 `checks_passed` (`math_utils.py` `533.9s`, `stats_utils.py` `287.6s`, `POISON_MARKER` stripped, `BlindInspector` isolated, `JUDGE` updated `c=0.78 -> 0.7976`).
 
 ---
 

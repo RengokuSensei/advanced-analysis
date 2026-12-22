@@ -283,9 +283,9 @@ class TestRepoMap(unittest.TestCase):
             self.assertNotIn("_cache", rm.text)
 
     def test_reverse_caller_edge_idf_token_cli_map_and_version_sync(self) -> None:
-        self.assertEqual(advanced_analysis.__version__, "0.9.0rc1")
+        self.assertEqual(advanced_analysis.__version__, "0.9.0rc2")
         pyproject_txt = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertIn('version = "0.9.0rc1"', pyproject_txt)
+        self.assertIn('version = "0.9.0rc2"', pyproject_txt)
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
